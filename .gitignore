@@ -1,0 +1,12 @@
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+.runtime/
+config/.env
+local.settings.json
+.env
+.terraform/
+*.tfstate*
+*.tfplan
+*.log

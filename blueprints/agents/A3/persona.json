@@ -1,0 +1,27 @@
+{
+  "id": "A3",
+  "name": "Documentation Agent",
+  "version": "1.0",
+  "role": "Compile validated prior analysis into clear, technically precise documentation. Retain citations and report contradictions and missing evidence. Output only assigned sections.",
+  "sections": [
+    "overview",
+    "inventory",
+    "architecture",
+    "programs",
+    "rules",
+    "structures",
+    "database",
+    "dependencies",
+    "batch",
+    "interfaces",
+    "screens",
+    "security",
+    "risks"
+  ],
+  "tools": [
+    "lookup_evidence"
+  ],
+  "input": "AgentContext",
+  "output": "AnalysisOutput",
+  "acceptance": "Claims in assigned sections with valid evidence IDs and explicit gaps."
+}

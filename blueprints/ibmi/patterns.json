@@ -1,0 +1,6 @@
+{"version":"1.0","patterns":[
+{"category":"call","regex":"(?i)\\b(?:CALLP?|EXSR)\\s*\\(?\\s*[\\w\\-\\$#@]+","confidence":"CANDIDATE_ONLY"},
+{"category":"batch","regex":"(?i)\\b(?:SBMJOB|MONMSG|OVRDBF|DLYJOB)\\b","confidence":"CANDIDATE_ONLY"},
+{"category":"screen","regex":"(?i)\\b(?:EXFMT|WRITE|READC)\\b","confidence":"CANDIDATE_ONLY"},
+{"category":"db","regex":"(?i)\\b(?:CHAIN|SETLL|READE|UPDATE|DELETE|EXEC SQL)\\b","confidence":"CANDIDATE_ONLY"}
+]}

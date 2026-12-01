@@ -1,0 +1,77 @@
+[
+  {
+    "id": "overview",
+    "title": "Executive application overview",
+    "scope": "Purpose, actors, entry points and major operations."
+  },
+  {
+    "id": "inventory",
+    "title": "Application and component inventory",
+    "scope": "Member identity, source area, language, counts and hashes."
+  },
+  {
+    "id": "architecture",
+    "title": "Current-state architecture",
+    "scope": "Components, boundaries and directed interactions."
+  },
+  {
+    "id": "programs",
+    "title": "Program, module and class documentation",
+    "scope": "Entry points, inputs, procedures, returns and side effects."
+  },
+  {
+    "id": "rules",
+    "title": "Business rules and processing logic",
+    "scope": "Conditions, calculation, action, outcome and error paths."
+  },
+  {
+    "id": "structures",
+    "title": "Data structure and interface analysis",
+    "scope": "Records, copybooks, parameters, layout and encoding."
+  },
+  {
+    "id": "database",
+    "title": "Database and data model",
+    "scope": "Fields, keys, files, database operations and relationships."
+  },
+  {
+    "id": "dependencies",
+    "title": "Dependencies and cross-references",
+    "scope": "Calls, includes, data access and resolution status."
+  },
+  {
+    "id": "batch",
+    "title": "Batch jobs and workflows",
+    "scope": "Submission, control flow, ordered program steps and failure handling."
+  },
+  {
+    "id": "interfaces",
+    "title": "Interfaces and integrations",
+    "scope": "File and program boundaries, protocols and evidence limitations."
+  },
+  {
+    "id": "screens",
+    "title": "UI and screen flows",
+    "scope": "5250 records, formats, keys, labels and interaction."
+  },
+  {
+    "id": "security",
+    "title": "Security and configuration",
+    "scope": "Source-observed authorization, library, commit and configuration settings."
+  },
+  {
+    "id": "risks",
+    "title": "Technical risks and unresolved items",
+    "scope": "Unresolved dependencies, runtime verification and export gaps."
+  },
+  {
+    "id": "traceability",
+    "title": "Source-to-documentation traceability",
+    "scope": "Map each claim to path, line range, evidence ID and hash."
+  },
+  {
+    "id": "quality",
+    "title": "Coverage and quality report",
+    "scope": "File and phase counts, citation quality and review signals."
+  }
+]

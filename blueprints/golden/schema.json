@@ -1,0 +1,434 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ValueMomentum AS400 Documentation",
+  "type": "object",
+  "required": [
+    "schema",
+    "application",
+    "source_sha256",
+    "sections",
+    "inventory",
+    "edges",
+    "traceability",
+    "quality",
+    "review_issues",
+    "gaps"
+  ],
+  "properties": {
+    "schema": {
+      "const": "1.0"
+    },
+    "application": {
+      "type": "string"
+    },
+    "source_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "sections": {
+      "type": "array",
+      "minItems": 15,
+      "maxItems": 15,
+      "prefixItems": [
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "overview"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "inventory"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "architecture"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "programs"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "rules"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "structures"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "database"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "dependencies"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "batch"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "interfaces"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "screens"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "security"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "risks"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "traceability"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/section"
+            },
+            {
+              "properties": {
+                "id": {
+                  "const": "quality"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "inventory": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "member",
+          "kind",
+          "line_count",
+          "sha256"
+        ]
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "category",
+          "path",
+          "start",
+          "target",
+          "resolution",
+          "resolved"
+        ]
+      }
+    },
+    "traceability": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "claim_id",
+          "section",
+          "evidence"
+        ],
+        "properties": {
+          "claim_id": {
+            "type": "string"
+          },
+          "section": {
+            "enum": [
+              "overview",
+              "inventory",
+              "architecture",
+              "programs",
+              "rules",
+              "structures",
+              "database",
+              "dependencies",
+              "batch",
+              "interfaces",
+              "screens",
+              "security",
+              "risks",
+              "traceability",
+              "quality"
+            ]
+          },
+          "evidence": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "path",
+                "start",
+                "end",
+                "sha256"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "quality": {
+      "type": "object",
+      "required": [
+        "source_files",
+        "sections",
+        "claims",
+        "coverage_percent",
+        "verified_citations_percent",
+        "quality_score"
+      ]
+    },
+    "review_issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "claim_id",
+          "severity",
+          "reason"
+        ]
+      }
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "$defs": {
+    "section": {
+      "type": "object",
+      "required": [
+        "id",
+        "title",
+        "scope",
+        "status",
+        "reason",
+        "claims"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "available",
+            "insufficient evidence"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "claims": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/claim"
+          }
+        }
+      }
+    },
+    "claim": {
+      "type": "object",
+      "required": [
+        "id",
+        "section",
+        "text",
+        "evidence"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "section": {
+          "enum": [
+            "overview",
+            "inventory",
+            "architecture",
+            "programs",
+            "rules",
+            "structures",
+            "database",
+            "dependencies",
+            "batch",
+            "interfaces",
+            "screens",
+            "security",
+            "risks",
+            "traceability",
+            "quality"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^E[0-9]+$"
+          }
+        }
+      }
+    }
+  }
+}

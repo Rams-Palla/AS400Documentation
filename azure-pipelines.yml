@@ -1,0 +1,140 @@
+trigger:
+  branches:
+    include: [main]
+pr:
+  branches:
+    include: [main]
+
+parameters:
+- name: deploy
+  type: boolean
+  default: false
+- name: environment
+  type: string
+  default: dev
+  values: [dev, test, prod]
+- name: rollbackTag
+  type: string
+  default: latest-build
+- name: poolName
+  displayName: Deployment agent pool with network access to Azure resources
+  type: string
+  default: Azure Pipelines
+
+stages:
+- stage: Validate
+  jobs:
+  - job: Build_and_test
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: "3.12"
+    - bash: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y doxygen graphviz
+        python -m pip install -r requirements-dev.txt -r requirements-azure.txt -r requirements-hosted.txt pip-audit ruff
+        python -m pip check
+        python -m pip_audit -r requirements-azure.txt -r requirements-dev.txt -r requirements-hosted.txt
+        ruff check app tests scripts function_app.py --select E9,F63,F7,F82
+      displayName: Validate Python dependencies and code
+    - bash: |
+        set -euo pipefail
+        mkdir -p test-results
+        python -m pytest -q --junitxml=test-results/backend.xml
+      displayName: Run headless workflow and agent tests
+    - task: PublishTestResults@2
+      condition: succeededOrFailed()
+      inputs:
+        testResultsFiles: "test-results/*.xml"
+        testResultsFormat: JUnit
+    - bash: |
+        set -euo pipefail
+        bash scripts/install-terraform.sh
+        terraform -chdir=infra fmt -check -recursive
+        terraform -chdir=infra init -backend=false -input=false
+        terraform -chdir=infra validate
+      displayName: Validate Terraform and provider schemas
+    - bash: |
+        set -euo pipefail
+        for component in workflow processing hosted-agent; do
+          docker build -f docker/$component.Dockerfile -t as400-$component:ci .
+        done
+      displayName: Build workflow, processing and hosted-agent images
+
+- ${{ if eq(parameters.deploy, true) }}:
+  - stage: Prepare
+    displayName: Build or select immutable images and prepare infrastructure plan
+    dependsOn: Validate
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    variables:
+    - group: as400-${{ parameters.environment }}
+    jobs:
+    - job: Plan
+      pool:
+        name: ${{ parameters.poolName }}
+        ${{ if eq(parameters.poolName, 'Azure Pipelines') }}:
+          vmImage: ubuntu-latest
+      steps:
+      - bash: bash scripts/install-terraform.sh
+      - task: AzureCLI@2
+        displayName: Plan environment with the federated service connection
+        inputs:
+          azureSubscription: $(azureServiceConnection)
+          addSpnToEnvironment: true
+          scriptType: bash
+          scriptLocation: inlineScript
+          inlineScript: bash scripts/deploy.sh plan
+        env:
+          TARGET_ENV: ${{ parameters.environment }}
+          REQUESTED_TAG: ${{ parameters.rollbackTag }}
+          AZURE_SUBSCRIPTION_ID: $(azureSubscriptionId)
+          STATE_ACCOUNT: $(stateAccount)
+          STATE_CONTAINER: $(stateContainer)
+          TF_VAR_prefix: $(resourcePrefix)
+          TF_VAR_location: $(azureLocation)
+          TF_VAR_operator_client_id: $(operatorClientId)
+          TF_VAR_operator_principal_id: $(operatorPrincipalId)
+          TF_VAR_workflow_audience: $(workflowAudience)
+          TF_VAR_network: $(networkJson)
+      - publish: $(Pipeline.Workspace)/as400-plan
+        artifact: as400-plan
+
+  - stage: Deploy
+    dependsOn: Prepare
+    variables:
+    - group: as400-${{ parameters.environment }}
+    jobs:
+    - deployment: Apply
+      displayName: Apply approved Terraform plan
+      environment: as400-${{ parameters.environment }}
+      pool:
+        name: ${{ parameters.poolName }}
+        ${{ if eq(parameters.poolName, 'Azure Pipelines') }}:
+          vmImage: ubuntu-latest
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - checkout: self
+            - download: current
+              artifact: as400-plan
+            - task: UsePythonVersion@0
+              inputs:
+                versionSpec: "3.12"
+            - bash: python -m pip install -r requirements-azure.txt
+            - bash: bash scripts/install-terraform.sh
+            - task: AzureCLI@2
+              inputs:
+                azureSubscription: $(azureServiceConnection)
+                addSpnToEnvironment: true
+                scriptType: bash
+                scriptLocation: inlineScript
+                inlineScript: bash scripts/deploy.sh apply
+              env:
+                TARGET_ENV: ${{ parameters.environment }}
+                AZURE_SUBSCRIPTION_ID: $(azureSubscriptionId)
+                STATE_ACCOUNT: $(stateAccount)
+                STATE_CONTAINER: $(stateContainer)

@@ -1,0 +1,3 @@
+-r requirements-azure-shared.txt
+azure-functions==1.26.0
+azure-functions-durable==1.7.0

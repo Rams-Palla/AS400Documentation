@@ -1,0 +1,107 @@
+import json
+from pathlib import Path
+from zipfile import ZipFile
+
+from app import cli, stage
+from app.agents import TITLES, contexts_for, run_agent
+from app.discovery import discover, unpack
+from app.intake import snapshot
+from app.store import LocalStore, digest
+
+BENCHMARK = Path(__file__).resolve().parents[1] / "AS400_CLMAPP_Synthetic_Source.zip"
+
+
+def test_mapped_snapshot_preserves_members_and_remains_immutable(tmp_path):
+    root = tmp_path / "staged"
+    original = unpack(BENCHMARK.read_bytes())
+    for relative, data in original.items():
+        member = root / relative
+        member.parent.mkdir(parents=True, exist_ok=True)
+        member.write_bytes(data)
+    mapped = snapshot(root)
+    assert mapped[2] == "mapped folder"
+    assert snapshot(BENCHMARK)[2] == "zip"
+    assert unpack(mapped[1]) == original
+    assert snapshot(root)[1] == mapped[1]
+    (root / "CLMAPP/README.md").write_text("Changed staging file.", encoding="utf-8")
+    assert digest(snapshot(root)[1]) != digest(mapped[1])
+    assert len(discover(mapped[1])["inventory"]) == 102
+
+
+def test_contexts_group_dependencies_and_consolidate_a3_once():
+    evidence = discover(BENCHMARK.read_bytes())
+    contexts = list(contexts_for("A1", evidence, [], "", list(TITLES)))
+    program = next(c for c in contexts if c.scope.endswith("/CLMNIGHT.CLLE"))
+    assert any(e["path"] == program.scope for e in program.evidence)
+    assert any(e["path"].endswith("/CLMIMPORT.SQLRPGLE") for e in program.evidence)
+    prior = [run_agent(role, evidence, [], "") for role in ("A1", "A2")]
+    consolidated, = contexts_for("A3", evidence, prior, "Check source inventory.", list(TITLES))
+    assert consolidated.scope == "Consolidated application data points"
+    assert len(consolidated.model_dump_json().encode()) < 75000
+    assert {"programs", "database", "inventory"} <= {c["section"] for c in consolidated.claims}
+    assert consolidated.gaps and consolidated.feedback
+
+
+def test_cli_review_handoff_and_version_gated_publication(tmp_path, monkeypatch, capsys):
+    store = LocalStore(tmp_path / "store")
+    monkeypatch.setattr(cli, "get_store", lambda: store)
+    assert cli.main(["run", str(BENCHMARK), "--name", "Generic IBM i documentation"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    project = first["project"]
+    assert first["status"] == "awaiting_review"
+    (tmp_path / "review.txt").write_text("Review highlights.", encoding="utf-8")
+    packet = tmp_path / "feedback.json"
+    packet.write_text(json.dumps({"draft_revision": 1, "items": [
+        {"section": "database", "lane": "engineering", "phase": "discovery",
+         "comment": "Review the parser's cross-file DDS context.",
+         "source_path": "CLMAPP/CLMDATA/QDDSSRC/CCLMPOL.LF", "source_line": 1,
+         "attachments": ["review.txt"]},
+        {"section": "overview", "lane": "agent", "comment": "Clarify the executive summary."}
+    ]}), encoding="utf-8")
+    assert cli.main(["feedback", project, str(packet)]) == 0
+    review = json.loads(capsys.readouterr().out)["review_feedback"][0]
+    item = review["items"][0]["id"]
+    assert len(review["items"]) == 2
+    assert cli.main(["approve", project, "--revision", "1"]) == 1
+    assert "engineering feedback" in capsys.readouterr().err
+    assert cli.main(["attachment", project, str(tmp_path / "download.txt"), item]) == 0
+    capsys.readouterr()
+    assert (tmp_path / "download.txt").read_text() == "Review highlights."
+    assert cli.main(["address", project, item, "--change-ref", "Fixture change record"]) == 0
+    capsys.readouterr()
+    assert cli.main(["rerun", project, "--phase", "documentation", "--item", item]) == 1
+    assert "required phase" in capsys.readouterr().err
+    assert cli.main(["rerun", project, "--phase", "discovery", "--item", item]) == 0
+    assert json.loads(capsys.readouterr().out)["revision"] == 2
+    assert cli.main(["approve", project, "--revision", "1"]) == 1
+    capsys.readouterr()
+    assert cli.main(["approve", project, "--revision", "2"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "awaiting_publication"
+    assert cli.main(["publish", project]) == 0
+    released = json.loads(capsys.readouterr().out)
+    assert released["status"] == "published" and released["revision"] == 2
+    file = tmp_path / "release.zip"
+    assert cli.main(["export", project, str(file)]) == 0
+    with ZipFile(file) as archive:
+        assert len(json.loads(archive.read("documentation.json"))["sections"]) == 15
+
+
+def test_sftp_handoff_uses_pinned_host_and_get_only(tmp_path, monkeypatch):
+    key = tmp_path / "test-key"
+    hosts = tmp_path / "known_hosts"
+    key.write_text("fixture")
+    hosts.write_text("fixture")
+    monkeypatch.setattr(stage.shutil, "which", lambda _: "sftp")
+
+    def transfer(command, cwd, **kwargs):
+        assert "StrictHostKeyChecking=yes" in command
+        assert "UserKnownHostsFile=pinned_hosts" in command
+        assert (cwd / "transfer.batch").read_text().strip() == 'get -R "/exports/application" payload'
+        payload = cwd / "payload"
+        payload.mkdir()
+        (payload / "PROGRAM.RPGLE").write_text("**free\nreturn;\n")
+
+    monkeypatch.setattr(stage.subprocess, "run", transfer)
+    target = stage.stage("fixture.example", "reader", 22, "/exports/application", tmp_path / "staged", key, hosts)
+    assert snapshot(target)[2] == "mapped folder"
+

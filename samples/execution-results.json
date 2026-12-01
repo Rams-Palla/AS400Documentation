@@ -1,0 +1,323 @@
+{
+  "project_id": "aef1faefd5764b8b96fb32bcbfcd99cf",
+  "run_id": "7d84cff4336c43ca96b398618de91fb0",
+  "source": {
+    "name": "CLMAPP",
+    "key": "aef1faefd5764b8b96fb32bcbfcd99cf/sources/acda0603e87c297792104eae8ad23fe1a00a1a8dd1e74ab5dc7cc9c9b9983bba.zip",
+    "sha256": "acda0603e87c297792104eae8ad23fe1a00a1a8dd1e74ab5dc7cc9c9b9983bba",
+    "origin": "mapped folder",
+    "bytes": 49124,
+    "files": 102,
+    "uploaded": "2026-11-30T07:13:38+00:00",
+    "uploaded_by": "RambabuPalla"
+  },
+  "documentation_url": "http://127.0.0.1:8000/",
+  "revision": 2,
+  "release": "7d84cff4336c43ca96b398618de91fb0-v2",
+  "quality": {
+    "source_files": 102,
+    "scoped_source_members": 78,
+    "members_with_analysis": 78,
+    "coverage_percent": 100.0,
+    "sections": 15,
+    "claims": 1262,
+    "verified_citations_percent": 100,
+    "quality_score": 100.0,
+    "quality_measure": "Percentage of candidate claims retained after citation and reviewer checks",
+    "review_issues": 0,
+    "blocking_findings": 0,
+    "unresolved_dependencies": 21,
+    "source_kinds": {
+      "Physical file": 18,
+      "Logical file": 24,
+      "Db2 SQL": 3,
+      "COBOL": 3,
+      "Copybook": 4,
+      "CL": 5,
+      "Printer file": 1,
+      "Display file": 3,
+      "SQLRPGLE": 15,
+      "RPGLE": 2,
+      "Operational notes": 2,
+      "Data fixture": 18,
+      "Interface sample": 2,
+      "Operational script": 1,
+      "Export manifest": 1
+    },
+    "engine": "local",
+    "agent_runtime": "deterministic",
+    "analysis_groups": 83,
+    "renderers": {
+      "html": "Golden Templates",
+      "doxygen": true,
+      "graphviz": true,
+      "diagrams": [
+        "architecture",
+        "batch",
+        "database"
+      ]
+    }
+  },
+  "history": [
+    {
+      "time": "2026-11-30T07:13:38+00:00",
+      "action": "run_started",
+      "actor": "RambabuPalla"
+    },
+    {
+      "time": "2026-11-30T07:13:38+00:00",
+      "action": "phase_started",
+      "actor": "system",
+      "phase": "ingestion",
+      "attempt": 1,
+      "revision": 1
+    },
+    {
+      "time": "2026-11-30T07:13:38+00:00",
+      "action": "phase_completed",
+      "actor": "system",
+      "phase": "ingestion",
+      "revision": 1,
+      "duration_ms": 47
+    },
+    {
+      "time": "2026-11-30T07:13:38+00:00",
+      "action": "phase_started",
+      "actor": "system",
+      "phase": "discovery",
+      "attempt": 1,
+      "revision": 1
+    },
+    {
+      "time": "2026-11-30T07:13:39+00:00",
+      "action": "phase_completed",
+      "actor": "system",
+      "phase": "discovery",
+      "revision": 1,
+      "duration_ms": 109
+    },
+    {
+      "time": "2026-11-30T07:13:39+00:00",
+      "action": "phase_started",
+      "actor": "system",
+      "phase": "analysis",
+      "attempt": 1,
+      "revision": 1
+    },
+    {
+      "time": "2026-11-30T07:13:39+00:00",
+      "action": "phase_completed",
+      "actor": "system",
+      "phase": "analysis",
+      "revision": 1,
+      "duration_ms": 78
+    },
+    {
+      "time": "2026-11-30T07:13:39+00:00",
+      "action": "phase_started",
+      "actor": "system",
+      "phase": "documentation",
+      "attempt": 1,
+      "revision": 1
+    },
+    {
+      "time": "2026-11-30T07:13:39+00:00",
+      "action": "phase_completed",
+      "actor": "system",
+      "phase": "documentation",
+      "revision": 1,
+      "duration_ms": 94
+    },
+    {
+      "time": "2026-11-30T07:13:39+00:00",
+      "action": "phase_started",
+      "actor": "system",
+      "phase": "evidence",
+      "attempt": 1,
+      "revision": 1
+    },
+    {
+      "time": "2026-11-30T07:13:39+00:00",
+      "action": "phase_completed",
+      "actor": "system",
+      "phase": "evidence",
+      "revision": 1,
+      "duration_ms": 94
+    },
+    {
+      "time": "2026-11-30T07:13:39+00:00",
+      "action": "phase_started",
+      "actor": "system",
+      "phase": "assembly",
+      "attempt": 1,
+      "revision": 1
+    },
+    {
+      "time": "2026-11-30T07:13:42+00:00",
+      "action": "phase_completed",
+      "actor": "system",
+      "phase": "assembly",
+      "revision": 1,
+      "duration_ms": 2719
+    },
+    {
+      "time": "2026-11-30T07:13:44+00:00",
+      "action": "record_feedback",
+      "actor": "RambabuPalla",
+      "phase": "assembly",
+      "revision": 1,
+      "feedback": "",
+      "command_id": "298e64e4dab44083b3c4f9b89356fca4"
+    },
+    {
+      "time": "2026-11-30T07:13:46+00:00",
+      "action": "rerun",
+      "actor": "RambabuPalla",
+      "phase": "discovery",
+      "revision": 2,
+      "feedback": "Application and component inventory #inventory: Recheck the source inventory against the export manifest.",
+      "command_id": "ac32234666a341aeac1982515fd68783",
+      "feedback_ids": [
+        "f3807bbee2474699b7ae6672bc0974d6"
+      ],
+      "engine": "Local rules",
+      "reason": "The feedback concerns source inventory, parsing, or dependency candidates."
+    },
+    {
+      "time": "2026-11-30T07:13:46+00:00",
+      "action": "phase_started",
+      "actor": "system",
+      "phase": "discovery",
+      "attempt": 1,
+      "revision": 2
+    },
+    {
+      "time": "2026-11-30T07:13:46+00:00",
+      "action": "phase_completed",
+      "actor": "system",
+      "phase": "discovery",
+      "revision": 2,
+      "duration_ms": 125
+    },
+    {
+      "time": "2026-11-30T07:13:46+00:00",
+      "action": "phase_started",
+      "actor": "system",
+      "phase": "analysis",
+      "attempt": 1,
+      "revision": 2
+    },
+    {
+      "time": "2026-11-30T07:13:46+00:00",
+      "action": "phase_completed",
+      "actor": "system",
+      "phase": "analysis",
+      "revision": 2,
+      "duration_ms": 78
+    },
+    {
+      "time": "2026-11-30T07:13:46+00:00",
+      "action": "phase_started",
+      "actor": "system",
+      "phase": "documentation",
+      "attempt": 1,
+      "revision": 2
+    },
+    {
+      "time": "2026-11-30T07:13:46+00:00",
+      "action": "phase_completed",
+      "actor": "system",
+      "phase": "documentation",
+      "revision": 2,
+      "duration_ms": 93
+    },
+    {
+      "time": "2026-11-30T07:13:46+00:00",
+      "action": "phase_started",
+      "actor": "system",
+      "phase": "evidence",
+      "attempt": 1,
+      "revision": 2
+    },
+    {
+      "time": "2026-11-30T07:13:47+00:00",
+      "action": "phase_completed",
+      "actor": "system",
+      "phase": "evidence",
+      "revision": 2,
+      "duration_ms": 93
+    },
+    {
+      "time": "2026-11-30T07:13:47+00:00",
+      "action": "phase_started",
+      "actor": "system",
+      "phase": "assembly",
+      "attempt": 1,
+      "revision": 2
+    },
+    {
+      "time": "2026-11-30T07:13:50+00:00",
+      "action": "phase_completed",
+      "actor": "system",
+      "phase": "assembly",
+      "revision": 2,
+      "duration_ms": 2891
+    },
+    {
+      "time": "2026-11-30T07:13:52+00:00",
+      "action": "approve",
+      "actor": "RambabuPalla",
+      "phase": "assembly",
+      "revision": 2,
+      "feedback": "",
+      "command_id": "bc35952dbbe7422fb49d75d0bcbbc682"
+    },
+    {
+      "time": "2026-11-30T07:13:53+00:00",
+      "action": "publish",
+      "actor": "RambabuPalla",
+      "phase": "publication",
+      "revision": 2,
+      "feedback": "",
+      "command_id": "c1c2a7a5e64a467184c65ec052032d18"
+    },
+    {
+      "time": "2026-11-30T07:13:54+00:00",
+      "action": "phase_started",
+      "actor": "system",
+      "phase": "publication",
+      "attempt": 1,
+      "revision": 2
+    },
+    {
+      "time": "2026-11-30T07:13:54+00:00",
+      "action": "phase_completed",
+      "actor": "system",
+      "phase": "publication",
+      "revision": 2,
+      "duration_ms": 78
+    }
+  ],
+  "review_feedback": [
+    {
+      "draft_revision": 1,
+      "items": [
+        {
+          "section": "inventory",
+          "comment": "Recheck the source inventory against the export manifest.",
+          "lane": "agent",
+          "claim_id": null,
+          "source_path": null,
+          "source_line": null,
+          "anchor": "#inventory",
+          "phase": null,
+          "id": "f3807bbee2474699b7ae6672bc0974d6",
+          "attachments": []
+        }
+      ],
+      "actor": "RambabuPalla",
+      "time": "2026-11-30T07:13:44+00:00",
+      "draft_key": "aef1faefd5764b8b96fb32bcbfcd99cf/7d84cff4336c43ca96b398618de91fb0/v1/assembly/1/artifact.json"
+    }
+  ]
+}

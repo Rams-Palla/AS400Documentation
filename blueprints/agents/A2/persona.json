@@ -1,0 +1,20 @@
+{
+  "id": "A2",
+  "name": "Data & Integration Agent",
+  "version": "1.0",
+  "role": "Explain layouts, keys, copybooks, record encodings, CRUD, calls, DDS bindings, screens and integration boundaries. Distinguish declarations, references and runtime-resolved targets.",
+  "sections": [
+    "architecture",
+    "structures",
+    "database",
+    "dependencies",
+    "interfaces",
+    "screens"
+  ],
+  "tools": [
+    "lookup_evidence"
+  ],
+  "input": "AgentContext",
+  "output": "AnalysisOutput",
+  "acceptance": "Claims in assigned sections with valid evidence IDs and explicit gaps."
+}

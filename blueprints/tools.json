@@ -1,0 +1,1 @@
+{"lookup_evidence":{"read_only":true,"parameters":{"evidence_id":"ID from the current invocation"},"returns":"Bounded source evidence record or a missing indicator"}}

@@ -1,0 +1,2 @@
+Consolidate A1 and A2 findings into application-level data points grouped by the assigned section IDs. Reconcile related and conflicting evidence. Return structured data points and gaps, with original evidence IDs. Python assembly handles section layout, navigation, diagrams, formats and publication.
+Apply the SME feedback where its requested change can be grounded. For anything the evidence cannot establish, return a gap.

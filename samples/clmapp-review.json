@@ -1,0 +1,11 @@
+{
+  "draft_revision": 1,
+  "items": [
+    {
+      "section": "inventory",
+      "anchor": "#inventory",
+      "lane": "agent",
+      "comment": "Recheck the source inventory against the export manifest."
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+-r requirements-core.txt
+azure-identity==1.27.0
+azure-storage-blob==12.31.1
+azure-data-tables==12.7.0
+azure-monitor-opentelemetry==1.8.12
+PyJWT[crypto]==2.15.1

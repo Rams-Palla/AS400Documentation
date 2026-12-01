@@ -1,0 +1,15 @@
+*
+!app/
+!app/**
+!blueprints/
+!blueprints/**
+!requirements-core.txt
+!requirements-azure.txt
+!requirements-azure-shared.txt
+!requirements-hosted.txt
+!function_app.py
+!host.json
+!docker/
+!docker/**
+**/__pycache__/
+**/*.pyc
