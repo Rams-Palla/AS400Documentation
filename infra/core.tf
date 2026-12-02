@@ -203,24 +203,15 @@ resource "azurerm_cognitive_deployment" "review" {
   }
 }
 
-resource "azurerm_role_assignment" "hosted_agent_consumer" {
-  scope                            = azurerm_cognitive_account_project.main.id
-  role_definition_id               = "/subscriptions/${data.azurerm_client_config.current.subscription_id}/providers/Microsoft.Authorization/roleDefinitions/eed3b665-ab3a-47b6-8f48-c9382fb1dad6"
+resource "azurerm_role_assignment" "direct_model_user" {
+  scope                            = azurerm_cognitive_account.foundry.id
+  role_definition_name             = "Cognitive Services OpenAI User"
   principal_id                     = azurerm_user_assigned_identity.service["workflow"].principal_id
   skip_service_principal_aad_check = true
 }
 
-resource "azurerm_role_assignment" "hosted_image_pull" {
-  scope                            = azurerm_container_registry.main.id
-  role_definition_name             = "AcrPull"
-  principal_id                     = azurerm_cognitive_account_project.main.identity[0].principal_id
-  skip_service_principal_aad_check = true
-  depends_on                       = [azapi_update_resource.registry_arm_auth]
-}
-
-resource "azurerm_role_assignment" "hosted_deployer" {
-  scope              = azurerm_cognitive_account_project.main.id
-  role_definition_id = "/subscriptions/${data.azurerm_client_config.current.subscription_id}/providers/Microsoft.Authorization/roleDefinitions/eadc314b-1a2d-4efa-be10-5d325db5065e"
-  principal_id       = data.azurerm_client_config.current.object_id
+moved {
+  from = azurerm_role_assignment.direct_model_user[0]
+  to   = azurerm_role_assignment.direct_model_user
 }
 

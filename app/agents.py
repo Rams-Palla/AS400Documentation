@@ -5,13 +5,14 @@ import time
 from collections import Counter, defaultdict
 from contextlib import AsyncExitStack
 from functools import lru_cache
+from itertools import chain
 from math import ceil
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import AGENT_RUNTIME, ROOT
+from .direct import ROLES, RUNTIME as DIRECT_RUNTIME, DirectAgent, DirectModelError, direct_settings
 from .discovery import analysis_groups
-from .foundry import RUNTIME, HostedAgent, hosted_settings
 from .store import digest, encode
 from .telemetry import record
 
@@ -57,7 +58,7 @@ class AgentContext(Contract):
 
 @lru_cache
 def blueprint(agent_id):
-    if agent_id not in {"A1", "A2", "A3", "A4"}:
+    if agent_id not in ROLES:
         raise ValueError("Agent is outside the approved registry.")
     folder = BLUEPRINT / "agents" / agent_id
     profile = json.loads((folder / "persona.json").read_text(encoding="utf-8"))
@@ -135,7 +136,7 @@ def local_analysis(agent_id, discovery, feedback):
         lookup = {f["id"]: f["path"] for f in candidates}
         claims.sort(key=lambda c: not (c["section"] in focus or
                     any(index[lookup[key]]["member"] in members for key in c["evidence"])))
-        gaps.append("The local runner prioritizes recognized members and topics from SME feedback. Semantic corrections require SME interpretation or Foundry execution.")
+        gaps.append("The local runner prioritizes recognized members and topics from SME feedback. Semantic corrections require SME interpretation or direct model execution.")
     if agent_id == "A1":
         gaps.append("Program outcomes and schedules require runtime confirmation on IBM i.")
     else:
@@ -196,43 +197,45 @@ def batches(items, limit):
         yield group
 
 
-async def foundry(agent_id, contexts, cache=None, release=None):
-    endpoint, release = hosted_settings(release)
+async def remote_analysis(agent_id, contexts, cache=None):
+    settings = direct_settings()
     lifecycle = blueprint(agent_id)[3]
     schema = ReviewOutput if agent_id == "A4" else AnalysisOutput
     totals = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost": None,
-              "model": None, "cache_hits": 0}
+              "model": settings["review" if agent_id == "A4" else "primary"], "cache_hits": 0}
     rate = int(os.getenv("FOUNDRY_TPM_PER_LANE", "18000"))
     remaining = 0.0
     outputs = []
     async with AsyncExitStack() as resources:
         agent = None
-        for context in contexts:
+        for batch_number, context in enumerate(contexts, 1):
             payload = context.model_dump(mode="json")
             payload_bytes = encode(payload)
             if cache:
                 store, folder = cache
-                fingerprint = digest(encode([agent_id, endpoint, release, schema.model_json_schema(), payload]))
+                fingerprint = digest(encode([agent_id, "direct", settings, schema.model_json_schema(), payload]))
                 key = f"{folder}/{agent_id}/{fingerprint}.json"
                 if store.exists(key):
                     outputs.append(schema.model_validate_json(store.read(key)).model_dump())
                     totals["cache_hits"] += 1
                     continue
             if agent is None:
-                agent = await resources.enter_async_context(HostedAgent(agent_id, release))
-                session = await resources.enter_async_context(agent.session())
+                agent = await resources.enter_async_context(DirectAgent(agent_id, settings))
             estimate = ceil(len(payload_bytes) / 3) + 3000
             await asyncio.sleep(max(0, remaining - time.monotonic()))
             remaining = time.monotonic() + 60 * estimate / rate
             record("agent.model_runs", 1, {"agent": agent_id}, kind="counter")
-            result = await agent.invoke(session, payload)
+            try:
+                result = await agent.invoke(payload)
+            except DirectModelError as exc:
+                raise DirectModelError(f"Batch {batch_number}: {exc}") from exc
             value = schema.model_validate(result.data).model_dump()
             if agent_id != "A4":
                 current = {item["id"] for item in context.evidence}
-                accepted = [entry for entry in value["claims"] if entry["evidence"]
-                            and set(entry["evidence"]) <= current]
+                accepted = [entry for entry in value["claims"] if entry["section"] in context.sections
+                            and entry["evidence"] and set(entry["evidence"]) <= current]
                 if len(accepted) != len(value["claims"]):
-                    value["gaps"].append("Excluded model output with evidence outside this invocation's input.")
+                    value["gaps"].append("Excluded model output outside this invocation's assigned sections or evidence.")
                 value["claims"] = accepted
             if cache:
                 store.put(key, encode(value))
@@ -274,7 +277,30 @@ def consolidated_context(discovery, prior, feedback, sections, facts):
                         gaps=[gap[:300] for gap in gaps[:30]])
 
 
-def contexts_for(agent_id, discovery, prior, feedback, sections):
+def documentation_batches(snapshot, sections):
+    by_section = defaultdict(list)
+    for claim in snapshot.claims:
+        by_section[claim["section"]].append(claim)
+    evidence = {row["id"]: row for row in snapshot.evidence}
+    overview_sections = ("programs", "inventory", "rules", "database", "batch", "interfaces", "screens", "risks")
+    architecture_sections = ("programs", "structures", "database", "dependencies", "batch", "interfaces", "screens")
+    supporting = {
+        "overview": [claim for section in overview_sections for claim in by_section[section][:1]],
+        "architecture": [claim for section in architecture_sections for claim in by_section[section][:1]],
+    }
+    for section in sections:
+        claims = [*by_section[section], *supporting.get(section, [])]
+        rows = [{"claim": claim, "evidence": [evidence[key] for key in claim["evidence"] if key in evidence]}
+                for claim in claims]
+        for group in list(batches(rows, 5400)) or [[]]:
+            references = {entry["id"]: entry for row in group for entry in row["evidence"]}
+            yield AgentContext(evidence=list(references.values()), claims=[row["claim"] for row in group],
+                               feedback=snapshot.feedback, sections=[section], gaps=snapshot.gaps[:5],
+                               scope=f"Application-level documentation for {TITLES[section]}. "
+                                     "Return at most eight concise, complete data points for this section.")
+
+
+def contexts_for(agent_id, discovery, prior, feedback, sections, runtime=None):
     facts = {fact["id"]: fact for fact in discovery["facts"]}
     if agent_id in {"A1", "A2"}:
         categories = (set(A1_SECTIONS) | {"operations", "program call"} if agent_id == "A1"
@@ -295,7 +321,11 @@ def contexts_for(agent_id, discovery, prior, feedback, sections):
                                    sections=sections, scope=unit["primary"])
         return
     if agent_id == "A3":
-        yield consolidated_context(discovery, prior, feedback, sections, facts)
+        snapshot = consolidated_context(discovery, prior, feedback, sections, facts)
+        if runtime == "direct":
+            yield from documentation_batches(snapshot, sections)
+        else:
+            yield snapshot
         return
     all_claims = [claim for result in prior for claim in result["claims"]]
     for group in batches(all_claims, 3400):
@@ -304,7 +334,7 @@ def contexts_for(agent_id, discovery, prior, feedback, sections):
                            claims=group, feedback=feedback, sections=list(dict.fromkeys(c["section"] for c in group)))
 
 
-def run_agent(agent_id, discovery, prior, feedback, cache=None, release=None):
+def run_agent(agent_id, discovery, prior, feedback, cache=None):
     started = time.monotonic()
     profile, _, _, lifecycle = blueprint(agent_id)
     sections = profile["sections"]
@@ -312,9 +342,14 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, release=None):
               "cache_hits": 0}
     schema_version = lifecycle["schema_version"]
     contract = ReviewOutput if agent_id == "A4" else AnalysisOutput
-    if AGENT_RUNTIME == "foundry":
-        groups = contexts_for(agent_id, discovery, prior, feedback, sections)
-        outputs, totals, schema_version = asyncio.run(foundry(agent_id, groups, cache, release))
+    if AGENT_RUNTIME == "direct":
+        groups = contexts_for(agent_id, discovery, prior, feedback, sections, AGENT_RUNTIME)
+        first = next(groups, None)
+        if first is None:
+            first = AgentContext(evidence=[], claims=[], feedback=feedback, sections=sections,
+                                 scope="No applicable source evidence or claims were discovered")
+        groups = chain((first,), groups)
+        outputs, totals, schema_version = asyncio.run(remote_analysis(agent_id, groups, cache))
         key = "issues" if agent_id == "A4" else "claims"
         result = {k: [item for output in outputs for item in output[k]] for k in (key, "gaps")}
         if agent_id == "A3":
@@ -349,7 +384,7 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, release=None):
         result["claims"] = [{**entry, "id": f"{agent_id}-{n:05}"} for n, entry in enumerate(filtered, 1)]
     result["gaps"] = list(dict.fromkeys(result["gaps"]))
     result["metrics"] = {**totals, "agent": agent_id, "blueprint": profile["version"], "schema": schema_version,
-                         "runtime": RUNTIME if AGENT_RUNTIME == "foundry" else "Deterministic local runner",
+                         "runtime": DIRECT_RUNTIME if AGENT_RUNTIME == "direct" else "Deterministic local runner",
                          "duration_ms": round((time.monotonic() - started) * 1000)}
     record("agent.duration", result["metrics"]["duration_ms"], {"agent": agent_id}, unit="ms")
     record("agent.input_tokens", totals["input_tokens"], {"agent": agent_id}, kind="counter")

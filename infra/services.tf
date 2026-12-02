@@ -1,10 +1,16 @@
 locals {
-  tenant           = data.azurerm_client_config.current.tenant_id
-  host             = "func-${local.name}"
-  image            = azurerm_container_registry.main.login_server
-  foundry_endpoint = "https://${azurerm_cognitive_account.foundry.custom_subdomain_name}.services.ai.azure.com/api/projects/${azurerm_cognitive_account_project.main.name}"
+  tenant         = data.azurerm_client_config.current.tenant_id
+  host           = "func-${local.name}"
+  image          = azurerm_container_registry.main.login_server
+  model_endpoint = "https://${azurerm_cognitive_account.foundry.custom_subdomain_name}.services.ai.azure.com"
+  direct_model_settings = {
+    AZURE_OPENAI_ENDPOINT          = local.model_endpoint
+    AZURE_OPENAI_DEPLOYMENT        = azurerm_cognitive_deployment.primary.name
+    AZURE_OPENAI_REVIEW_DEPLOYMENT = try(azurerm_cognitive_deployment.review[0].name, "")
+  }
   common = {
     APP_MODE                              = "azure"
+    AGENT_RUNTIME                         = "direct"
     ARTIFACT_ACCOUNT                      = azurerm_storage_account.main["art"].name
     APPLICATIONINSIGHTS_CONNECTION_STRING = azurerm_application_insights.main.connection_string
   }
@@ -143,19 +149,17 @@ resource "azurerm_linux_function_app" "workflow" {
     WORKFLOW_AUDIENCE                                  = var.workflow_audience
     WORKFLOW_CALLER_CLIENT_ID                          = var.operator_client_id
     PROCESSING_JOB_ID                                  = azurerm_container_app_job.processor.id
-    FOUNDRY_PROJECT_ENDPOINT                           = local.foundry_endpoint
-    FOUNDRY_AGENT_RELEASE                              = var.image_tag
     FOUNDRY_TPM_PER_LANE                               = tostring(var.tpm_per_lane)
     FOUNDRY_INPUT_USD_PER_M                            = var.model_rates.input_usd_per_m
     FOUNDRY_OUTPUT_USD_PER_M                           = var.model_rates.output_usd_per_m
     FOUNDRY_REVIEW_INPUT_USD_PER_M                     = var.model_rates.review_input_usd_per_m
     FOUNDRY_REVIEW_OUTPUT_USD_PER_M                    = var.model_rates.review_output_usd_per_m
     OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT = "false"
-  })
+  }, local.direct_model_settings)
   depends_on = [
     azurerm_role_assignment.registry,
     azurerm_role_assignment.durable,
-    azurerm_role_assignment.hosted_agent_consumer,
+    azurerm_role_assignment.direct_model_user,
     azurerm_role_assignment.job_operator,
     azurerm_private_endpoint.data,
   ]

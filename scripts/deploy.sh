@@ -36,8 +36,9 @@ case "${1:-}" in
     fi
     hostname="$(az acr show --name "$registry" --query loginServer -o tsv --only-show-errors)"
     az acr login --name "$registry" --only-show-errors
-    for component in workflow processing hosted-agent; do
+    for component in workflow processing; do
       repository="as400-$component"
+      if [[ "$component" == processing ]]; then repository="as400-processor"; fi
       image="$hostname/$repository:$tag"
       if ! az acr repository show --name "$registry" --image "$repository:$tag" --only-show-errors >/dev/null 2>&1; then
         if [[ "$REQUESTED_TAG" != latest-build ]]; then
@@ -55,13 +56,6 @@ case "${1:-}" in
     ;;
   apply)
     terraform -chdir=infra apply -input=false "$plan_dir/environment.tfplan"
-    registry="$(terraform -chdir=infra output -raw registry)"
-    release="$(terraform -chdir=infra output -raw hosted_agent_release)"
-    python -m scripts.deploy_hosted_agents \
-      --project-endpoint "$(terraform -chdir=infra output -raw foundry_project_endpoint)" \
-      --release "$release" --image "$registry/as400-hosted-agent:$release" \
-      --primary-model "$(terraform -chdir=infra output -raw agent_model_deployment)" \
-      --review-model "$(terraform -chdir=infra output -raw review_model_deployment)"
     resource_group="$(terraform -chdir=infra output -raw resource_group)"
     workflow="$(terraform -chdir=infra output -raw workflow_name)"
     az functionapp show --resource-group "$resource_group" --name "$workflow" --query state -o tsv

@@ -3,7 +3,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from app import cli, stage
-from app.agents import TITLES, contexts_for, run_agent
+from app.agents import TITLES, blueprint, contexts_for, run_agent
 from app.discovery import discover, unpack
 from app.intake import snapshot
 from app.store import LocalStore, digest
@@ -40,6 +40,23 @@ def test_contexts_group_dependencies_and_consolidate_a3_once():
     assert len(consolidated.model_dump_json().encode()) < 75000
     assert {"programs", "database", "inventory"} <= {c["section"] for c in consolidated.claims}
     assert consolidated.gaps and consolidated.feedback
+
+
+def test_direct_author_batches_keep_section_evidence_and_overview_context():
+    discovery = discover(BENCHMARK.read_bytes())
+    sections = blueprint("A3")[0]["sections"]
+    analysis = [run_agent(role, discovery, [], "") for role in ("A1", "A2")]
+    original, = contexts_for("A3", discovery, analysis, "", sections)
+    batches = list(contexts_for("A3", discovery, analysis, "Check source inventory.", sections, "direct"))
+    assert set(sections) == {batch.sections[0] for batch in batches}
+    assert all(len(batch.sections) == 1 and len(batch.model_dump_json().encode()) < 9000 for batch in batches)
+    assert all(batch.feedback == "Check source inventory." for batch in batches)
+    assert all(set(claim["evidence"]) <= {fact["id"] for fact in batch.evidence}
+               for batch in batches for claim in batch.claims)
+    assert all(any(claim in batch.claims for batch in batches if batch.sections == [claim["section"]])
+               for claim in original.claims)
+    assert any(batch.sections == ["overview"] and batch.claims for batch in batches)
+    assert any(batch.sections == ["architecture"] and batch.claims for batch in batches)
 
 
 def test_cli_review_handoff_and_version_gated_publication(tmp_path, monkeypatch, capsys):

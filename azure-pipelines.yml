@@ -35,9 +35,9 @@ stages:
         set -euo pipefail
         sudo apt-get update
         sudo apt-get install -y doxygen graphviz
-        python -m pip install -r requirements-dev.txt -r requirements-azure.txt -r requirements-hosted.txt pip-audit ruff
+        python -m pip install -r requirements.txt pytest==9.2.0 pip-audit ruff
         python -m pip check
-        python -m pip_audit -r requirements-azure.txt -r requirements-dev.txt -r requirements-hosted.txt
+        python -m pip_audit -r requirements.txt
         ruff check app tests scripts function_app.py --select E9,F63,F7,F82
       displayName: Validate Python dependencies and code
     - bash: |
@@ -59,10 +59,10 @@ stages:
       displayName: Validate Terraform and provider schemas
     - bash: |
         set -euo pipefail
-        for component in workflow processing hosted-agent; do
+        for component in workflow processing; do
           docker build -f docker/$component.Dockerfile -t as400-$component:ci .
         done
-      displayName: Build workflow, processing and hosted-agent images
+      displayName: Build workflow and processing images
 
 - ${{ if eq(parameters.deploy, true) }}:
   - stage: Prepare
@@ -121,10 +121,6 @@ stages:
             - checkout: self
             - download: current
               artifact: as400-plan
-            - task: UsePythonVersion@0
-              inputs:
-                versionSpec: "3.12"
-            - bash: python -m pip install -r requirements-azure.txt
             - bash: bash scripts/install-terraform.sh
             - task: AzureCLI@2
               inputs:

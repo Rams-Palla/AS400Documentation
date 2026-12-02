@@ -6,7 +6,7 @@ import azure.durable_functions as df
 import azure.functions as func
 
 from app.config import MODE, instrument, required
-from app.foundry import hosted_settings
+from app.direct import direct_settings
 from app.job import ALLOWED, launch, probe
 from app.security import workflow_principal
 from app.store import Conflict, get_store
@@ -29,7 +29,7 @@ async def control(req: func.HttpRequest, client: df.DurableOrchestrationClient):
     existing = await client.get_status(run_id)
     if operation == "start":
         required("ARTIFACT_ACCOUNT", "PROCESSING_JOB_ID")
-        hosted_settings()
+        direct_settings()
         if existing is None:
             await client.start_new("documentation_orchestrator", run_id, payload)
     elif operation == "command":

@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from .config import AGENT_RUNTIME
-from .foundry import RUNTIME, HostedAgent
+from .direct import RUNTIME as DIRECT_RUNTIME, DirectAgent
 from .store import Conflict
 
 Phase = Literal["ingestion", "discovery", "analysis", "documentation", "evidence", "assembly"]
@@ -48,10 +48,14 @@ class ReworkInput(BaseModel):
     eligible_phases: dict[Phase, str]
 
 
-def local_plan(feedback, eligible):
-    match = [phase for phase, name in EXPLICIT.items() if re.search(
+def explicit_phases(feedback):
+    return [phase for phase, name in EXPLICIT.items() if re.search(
         rf"\b(?:rerun|re-run|re-execute|repeat|restart(?:\s+from)?|start\s+(?:again\s+)?from)\s+(?:the\s+)?{name}\b",
         feedback, re.I)]
+
+
+def local_plan(feedback, eligible):
+    match = explicit_phases(feedback)
     if match:
         choices = match
     else:
@@ -64,24 +68,23 @@ def local_plan(feedback, eligible):
     return ReworkPlan(phase=selected, reason=REASON[selected])
 
 
-async def foundry_plan(feedback, eligible, release=None):
+async def direct_plan(feedback, eligible):
     payload = ReworkInput(feedback=feedback, eligible_phases={phase: REASON[phase] for phase in eligible})
-    async with HostedAgent("Rework", release) as agent, agent.session() as session:
-        result = await agent.invoke(session, payload.model_dump())
+    async with DirectAgent("A3") as agent:
+        result = await agent.invoke(payload.model_dump(), feedback_routing=True)
     return ReworkPlan.model_validate(result.data)
 
 
-def recommend(feedback, eligible, release=None):
+def recommend(feedback, eligible):
     if not feedback.strip():
         raise Conflict("Enter SME feedback before requesting automatic phase selection.")
-    if AGENT_RUNTIME == "foundry":
+    plan, engine = local_plan(feedback, eligible), "Local rules"
+    if AGENT_RUNTIME == "direct" and not plan.phase and not explicit_phases(feedback):
         try:
-            plan = asyncio.run(foundry_plan(feedback, eligible, release))
+            plan = asyncio.run(direct_plan(feedback, eligible))
         except Exception as exc:
-            raise Conflict("Foundry could not route the feedback. Try again or select a phase manually.") from exc
-        engine = RUNTIME
-    else:
-        plan, engine = local_plan(feedback, eligible), "Local rules"
+            raise Conflict("The remote model could not route the feedback. Try again or select a phase manually.") from exc
+        engine = f"A3 via {DIRECT_RUNTIME}"
     if not plan.phase or plan.phase not in eligible:
         raise Conflict("The feedback did not identify an available restart phase. Specify the issue or select a phase manually.")
     return plan.phase, {"engine": engine, "reason": plan.reason.strip()[:280] or REASON[plan.phase]}

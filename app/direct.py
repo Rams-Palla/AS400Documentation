@@ -1,0 +1,130 @@
+"""Run a MAF role against the Azure OpenAI Responses API."""
+import asyncio
+import os
+import re
+from contextlib import AsyncExitStack
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .config import MODE, credential, required
+
+ROLES = ("A1", "A2", "A3", "A4")
+RUNTIME = "Azure OpenAI Responses API (MAF)"
+SCOPE = "https://cognitiveservices.azure.com/.default"
+
+
+class DirectModelError(RuntimeError):
+    """An inference failure with diagnostics safe to persist."""
+
+
+class InvocationResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: str
+    model: str = Field(min_length=1)
+    data: dict
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+
+
+def direct_settings():
+    endpoint, primary = required("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_DEPLOYMENT")
+    url = urlsplit(endpoint.rstrip("/"))
+    if (url.scheme != "https" or not url.hostname or
+            not url.hostname.endswith((".openai.azure.com", ".services.ai.azure.com")) or
+            url.netloc != url.hostname or url.query or url.fragment or
+            url.path not in {"", "/openai/v1", "/openai/v1/responses"}):
+        raise ValueError("AZURE_OPENAI_ENDPOINT must be an HTTPS Azure model resource or Responses API URL.")
+    return {"endpoint": f"https://{url.hostname}/openai/v1/", "primary": primary,
+            "review": os.getenv("AZURE_OPENAI_REVIEW_DEPLOYMENT") or primary}
+
+
+class DirectAgent:
+    def __init__(self, role, settings=None):
+        if role not in ROLES:
+            raise ValueError("Agent role is outside the approved registry.")
+        settings = settings if settings is not None else direct_settings()
+        self.role = role
+        self.endpoint = settings["endpoint"]
+        self.model = settings["review" if role == "A4" else "primary"]
+        self.resources = AsyncExitStack()
+
+    async def __aenter__(self):
+        from agent_framework.openai import OpenAIChatClient
+        from azure.identity import get_bearer_token_provider
+        from openai import AsyncOpenAI
+
+        async with AsyncExitStack() as resources:
+            key = (os.getenv("AZURE_OPENAI_API_KEY") or "").strip() if MODE == "local" else ""
+            if key:
+                auth = key
+            else:
+                identity = credential()
+                resources.callback(identity.close)
+                get_token = get_bearer_token_provider(identity, SCOPE)
+
+                async def get_access_token():
+                    return await asyncio.to_thread(get_token)
+
+                auth = get_access_token
+            client = await resources.enter_async_context(AsyncOpenAI(
+                base_url=self.endpoint, api_key=auth, max_retries=2, timeout=120))
+            self.client = OpenAIChatClient(model=self.model, async_client=client)
+            self.resources = resources.pop_all()
+        return self
+
+    async def __aexit__(self, *args):
+        await self.resources.__aexit__(*args)
+
+    async def invoke(self, payload, *, feedback_routing=False):
+        from agent_framework.exceptions import ChatClientException
+        from openai import APIConnectionError, APIStatusError
+
+        from .agent_runner import InvalidModelOutput, run_role
+
+        try:
+            result = await run_role(self.role, payload, self.client, self.model, feedback_routing=feedback_routing)
+        except InvalidModelOutput as exc:
+            raise DirectModelError(f"{self.role} on deployment {self.model}: {exc}") from exc
+        except (ChatClientException, APIStatusError, APIConnectionError) as exc:
+            provider_error = exc.__cause__ if isinstance(exc, ChatClientException) else exc
+            if isinstance(provider_error, APIStatusError):
+                detail = f"HTTP {provider_error.status_code}"
+                if isinstance(provider_error.code, str) and re.fullmatch(
+                        r"[A-Za-z][A-Za-z0-9_.-]{0,79}", provider_error.code):
+                    detail += f"; Azure code {provider_error.code}"
+                request_id = (provider_error.response.headers.get("apim-request-id")
+                              or provider_error.request_id or "")
+                if re.fullmatch(r"[A-Za-z0-9_-]{12,80}", request_id):
+                    detail += f"; request ID {request_id}"
+            else:
+                detail = type(provider_error or exc).__name__
+            raise DirectModelError(f"{self.role} could not invoke deployment {self.model} ({detail}).") from exc
+        if not result.input_tokens or not result.output_tokens:
+            raise DirectModelError(f"{self.role} returned no model usage for deployment {self.model}.")
+        return result
+
+
+async def check_model():
+    """Verify each approved agent and its deployment using a built-in input."""
+    from .agents import AgentContext
+
+    settings = direct_settings()
+    evidence = {"id": "E1", "path": "DEMO/DOCUMENTATION_CHECK.RPGLE", "start": 1, "end": 1,
+                "category": "branch rule", "statement": "If status equals OPEN, set eligible to true."}
+    claim = {"id": "C1", "section": "rules", "text": evidence["statement"], "evidence": ["E1"]}
+    checks = []
+    for role in ROLES:
+        section = "database" if role == "A2" else "rules"
+        payload = AgentContext(evidence=[evidence], claims=[claim] if role in {"A3", "A4"} else [],
+                               feedback="", sections=[section], scope="Built-in connectivity check")
+        try:
+            async with DirectAgent(role, settings) as agent:
+                result = await agent.invoke(payload.model_dump(mode="json"))
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, DirectModelError) else type(exc).__name__
+            raise RuntimeError(f"{role} on Azure OpenAI failed the live model check ({detail}). "
+                               "Check resource access, deployment name, and your API key or Entra sign-in.") from exc
+        checks.append({"role": role, "model": result.model, "input_tokens": result.input_tokens,
+                       "output_tokens": result.output_tokens})
+    return {"runtime": RUNTIME, "roles": checks}

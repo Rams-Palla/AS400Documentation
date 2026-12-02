@@ -1,5 +1,6 @@
 """Operator CLI for a headless documentation run."""
 import argparse
+import asyncio
 import getpass
 import json
 import os
@@ -16,7 +17,8 @@ from .config import AGENT_RUNTIME, MODE
 from .intake import snapshot
 from .review import read_packet
 from .store import Conflict, get_store
-from .workflow import PHASES, add_run, add_source, command, current, local_tick, new_project, read_json, set_dispatch
+from .workflow import (PHASES, add_run, add_source, command, current, local_tick, new_project, read_json,
+                       run_agent_runtime, set_dispatch)
 
 
 @contextmanager
@@ -47,7 +49,8 @@ def show(project):
     report = {"project": project["id"], "name": project["name"], "source": project["source"],
               "releases": project["releases"], "controller": MODE, "agent_runtime": AGENT_RUNTIME}
     if run:
-        report.update(run_id=run["id"], revision=run["revision"], status=run["status"], phase=PHASES[run["phase"]],
+        report.update(agent_runtime=run_agent_runtime(run), run_id=run["id"], revision=run["revision"],
+                      status=run["status"], phase=PHASES[run["phase"]],
                       artifacts=run["artifacts"], review_feedback=run.get("review_feedback", []),
                       error=run["error"], history=run["history"], quality=run["quality"])
         if run.get("hosted_release"):
@@ -81,9 +84,9 @@ def dispatch(store, project_id, run_id):
 
 
 def start(store, args, actor):
-    if MODE == "local" and AGENT_RUNTIME == "foundry":
-        from .foundry import hosted_settings
-        hosted_settings()
+    if MODE == "local" and AGENT_RUNTIME == "direct":
+        from .direct import direct_settings
+        direct_settings()
     name, data, origin = snapshot(args.source)
     if args.project:
         project_id = args.project
@@ -158,6 +161,7 @@ def bundle(project, args):
 def parser():
     root = argparse.ArgumentParser(description=__doc__)
     commands = root.add_subparsers(dest="command", required=True)
+    commands.add_parser("check-model", aliases=["check-foundry"], help="Verify Azure model access with a live call per role")
     run = commands.add_parser("run", help="Snapshot a local or mapped directory or ZIP, and run to the next gate")
     run.add_argument("source", type=Path)
     run.add_argument("--project")
@@ -214,6 +218,13 @@ def main(argv=None):
     args = cli.parse_args(argv)
     actor = getpass.getuser()
     try:
+        if args.command in {"check-model", "check-foundry"}:
+            if MODE != "local" or AGENT_RUNTIME != "direct":
+                raise Conflict("Use APP_MODE=local and AGENT_RUNTIME=direct for the model check.")
+            from .direct import check_model
+
+            print(json.dumps(asyncio.run(check_model()), indent=2))
+            return 0
         if args.command == "stage":
             from .stage import stage
             print(stage(args.host, args.user, args.port, args.remote, args.destination, args.identity, args.known_hosts))

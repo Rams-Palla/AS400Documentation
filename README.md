@@ -8,7 +8,7 @@ Use Python 3.12. Install Doxygen and Graphviz for the complete documentation pac
 
 ```powershell
 py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-core.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 $env:APP_MODE = 'local'
 $env:APP_DATA = '.runtime/headless'
 .\.venv\Scripts\python.exe -m app.cli run AS400_CLMAPP_Synthetic_Source.zip --name 'CLMAPP'
@@ -57,7 +57,7 @@ $demoProject = (Get-Content samples/execution-results.json -Raw | ConvertFrom-Js
 - [Revised architecture](docs/architecture.md)
 - [SSH staging and Azure target](docs/azure.md)
 
-## Enable Foundry Hosted Agents
+## Enable Azure model execution
 
-Install `requirements-azure.txt`. For a CLI POC with local state, copy `config/.env.example` to `config/.env`. Keep `APP_MODE=local` and set `AGENT_RUNTIME=foundry`, `FOUNDRY_PROJECT_ENDPOINT`, and `FOUNDRY_AGENT_RELEASE`. Use the project and release where A1–A4 and Rework are already deployed as Hosted Agents. Sign in with `az login --tenant <tenant-id>` using an identity with **Foundry Agent Consumer** access to that project. The deterministic showcase requires only the core requirements and uses zero Azure model calls. [Configuration and deployment](docs/azure.md)
+The four code-first MAF agents call Azure OpenAI directly. To enable them locally, copy the settings from `config/.env.example`, set the model endpoint and deployment names, and sign in with Azure CLI or set a local API key. Run `python -m app.cli check-model` before selecting your ZIP. Local deterministic mode remains available for testing. [Azure setup and verification](docs/azure.md#direct-azure-openai)
 

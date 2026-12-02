@@ -1,0 +1,13 @@
+agent-framework-core==1.26.0
+agent-framework-openai==1.18.2
+azure-data-tables==12.7.0
+azure-functions==1.26.0
+azure-functions-durable==1.7.0
+azure-identity==1.27.0
+azure-monitor-opentelemetry==1.8.12
+azure-storage-blob==12.31.1
+httpx==0.28.1
+openai==3.61.0
+pydantic==2.11.3
+PyJWT[crypto]==2.15.1
+python-dotenv==1.2.4

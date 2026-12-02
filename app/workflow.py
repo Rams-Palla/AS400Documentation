@@ -6,9 +6,9 @@ from uuid import uuid4
 
 from .agents import run_agent
 from .assembly import assemble, package
-from .config import AGENT_RUNTIME
+from .config import AGENT_RUNTIME, MODE
+from .direct import DirectModelError, direct_settings
 from .discovery import discover, unpack
-from .foundry import hosted_settings
 from .review import approval_ready, feedback_item, feedback_text
 from .rework import recommend
 from .store import Conflict, digest, encode
@@ -59,6 +59,7 @@ def add_source(store, project_id, file_name, data, origin, actor):
 
 def add_run(store, project_id, gates, actor, source_sha=None):
     gates = list(dict.fromkeys([*gates, *DEFAULT_GATES]))
+    model_config = {"direct_model": direct_settings()} if MODE == "local" and AGENT_RUNTIME == "direct" else {}
     def change(p):
         if not p["source"]:
             raise Conflict("Add an approved source archive first.")
@@ -69,7 +70,7 @@ def add_run(store, project_id, gates, actor, source_sha=None):
         run = {"id": uuid4().hex, "created": timestamp(), "finished": None, "status": "queued",
                "phase": 0, "revision": 1, "attempt": 0, "source": p["source"], "gates": gates,
                "artifacts": {}, "versions": [], "approvals": {}, "history": [], "feedback": {},
-               "error": None, "quality": {}, "dispatch": "pending"}
+               "error": None, "quality": {}, "dispatch": "pending", "agent_runtime": AGENT_RUNTIME, **model_config}
         event(run, "run_started", actor)
         p["runs"].append(run)
     return store.edit(project_id, change)
@@ -86,13 +87,28 @@ def set_dispatch(store, project_id, run_id, outcome):
     return store.edit(project_id, change)
 
 
+def run_agent_runtime(run):
+    return run.get("agent_runtime", "foundry" if run.get("hosted_release") else "deterministic")
+
+
+def check_run_runtime(run):
+    expected = run_agent_runtime(run)
+    if expected == "foundry":
+        raise Conflict("This historical Hosted Agent run is available for inspection and export. Start a new direct run to reprocess it.")
+    if expected != AGENT_RUNTIME:
+        raise Conflict(f"This run uses AGENT_RUNTIME={expected}. Restore that setting or start a new run.")
+    if expected == "direct" and run.get("direct_model") and direct_settings() != run["direct_model"]:
+        raise Conflict("Restore the run's Azure model endpoint and deployments or start a new run.")
+
+
 def start_step(store, project_id, run_id):
     def change(p):
         run = by_run(p, run_id)
         if current(p)["id"] != run_id or run["status"] != "queued":
             return
-        if AGENT_RUNTIME == "foundry" and "hosted_release" not in run:
-            run["hosted_release"] = hosted_settings()[1]
+        check_run_runtime(run)
+        if AGENT_RUNTIME == "direct" and "direct_model" not in run:
+            run["direct_model"] = direct_settings()
         run["status"] = "running"
         run["attempt"] += 1
         event(run, "phase_started", phase=PHASES[run["phase"]], attempt=run["attempt"],
@@ -127,6 +143,8 @@ def execute(store, task, agent=None):
         return stored
     project = store.get(task["project_id"])
     run = by_run(project, task["run_id"])
+    if phase in {"analysis", "documentation", "evidence"}:
+        check_run_runtime(run)
     started = time.monotonic()
     cache = (store, f'{task["project_id"]}/analysis-cache')
     feedback = "\n".join(text for phase_name, text in run["feedback"].items()
@@ -141,7 +159,7 @@ def execute(store, task, agent=None):
         result = discover(store.read(run["source"]["key"]))
         record("discovery.files", len(result["inventory"]))
     elif phase == "analysis" and agent:
-        result = run_agent(agent, get_input(store, run, "discovery"), [], feedback, cache, run.get("hosted_release"))
+        result = run_agent(agent, get_input(store, run, "discovery"), [], feedback, cache)
         runtime = result["metrics"]
     elif phase == "analysis":
         result = {name: read_json(store, base + f"/{name}-data.json")
@@ -151,14 +169,18 @@ def execute(store, task, agent=None):
         discovery = get_input(store, run, "discovery")
         if phase == "documentation":
             prior = get_input(store, run, "analysis")
-            result = run_agent("A3", discovery, [prior["A1"], prior["A2"]], feedback, cache, run.get("hosted_release"))
+            result = run_agent("A3", discovery, [prior["A1"], prior["A2"]], feedback, cache)
         else:
-            result = run_agent("A4", discovery, [get_input(store, run, "documentation")], feedback, cache,
-                               run.get("hosted_release"))
+            result = run_agent("A4", discovery, [get_input(store, run, "documentation")], feedback, cache)
         runtime = result["metrics"]
     elif phase == "assembly":
         result = assemble(project, get_input(store, run, "discovery"),
                           get_input(store, run, "documentation"), get_input(store, run, "evidence"))
+        if run_agent_runtime(run) == "direct":
+            provenance = {**run["artifacts"]["analysis"]["runtime"],
+                          "A3": run["artifacts"]["documentation"]["runtime"],
+                          "A4": run["artifacts"]["evidence"]["runtime"]}
+            result["quality"]["model_execution"] = {"runtime": "direct", "roles": provenance}
         rendered = package(result)
         bundle = base + "/documentation.zip"
         store.put(bundle, rendered)
@@ -267,8 +289,8 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
             raise Conflict("Run changed. Reload and review the current version.")
         if run["status"] in {"running", "dispatch_failed"}:
             raise Conflict("Wait for the current phase or cancel the run before rework.")
-        phase, automatic = recommend(feedback, PHASES[:min(run["phase"] + 1, len(PHASES) - 1)],
-                                     run.get("hosted_release"))
+        check_run_runtime(run)
+        phase, automatic = recommend(feedback, PHASES[:min(run["phase"] + 1, len(PHASES) - 1)])
         route.update(automatic)
 
     def change(p):
@@ -277,6 +299,8 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
             raise Conflict("Only the current run can be changed.")
         if any(h.get("command_id") == command_id for h in run["history"]):
             return
+        if action in {"approve", "publish", "retry", "rerun", "reject", "request_changes", "restart"}:
+            check_run_runtime(run)
         index = run["phase"]
         active = PHASES[index]
         if run["revision"] != expected_revision or active != expected_phase:
@@ -351,6 +375,8 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
 
 
 def error_code(exc):
+    if isinstance(exc, DirectModelError):
+        return {"type": type(exc).__name__, "message": str(exc)}
     return {"type": type(exc).__name__, "message": "Phase execution failed. Check service diagnostics and retry configuration."}
 
 

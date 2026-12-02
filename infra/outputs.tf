@@ -18,12 +18,8 @@ output "artifact_account" {
   value = azurerm_storage_account.main["art"].name
 }
 
-output "foundry_project_endpoint" {
-  value = local.foundry_endpoint
-}
-
-output "hosted_agent_release" {
-  value = var.image_tag
+output "azure_openai_endpoint" {
+  value = local.model_endpoint
 }
 
 output "agent_model_deployment" {
