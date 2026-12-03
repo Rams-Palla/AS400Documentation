@@ -50,6 +50,7 @@ def show(project):
               "releases": project["releases"], "controller": MODE, "agent_runtime": AGENT_RUNTIME}
     if run:
         report.update(agent_runtime=run_agent_runtime(run), run_id=run["id"], revision=run["revision"],
+                      analysis_input=run.get("analysis_input", "facts-v1"),
                       status=run["status"], phase=PHASES[run["phase"]],
                       artifacts=run["artifacts"], review_feedback=run.get("review_feedback", []),
                       error=run["error"], history=run["history"], quality=run["quality"])
@@ -96,7 +97,9 @@ def start(store, args, actor):
         project_id = project["id"]
     staged = add_source(store, project_id, name, data, origin, actor)
     project = add_run(store, project_id, [], actor, source_sha=staged["source"]["sha256"])
-    dispatch(store, project_id, current(project)["id"])
+    run_id = current(project)["id"]
+    print(f"as400: project {project_id}, run {run_id}", file=sys.stderr, flush=True)
+    dispatch(store, project_id, run_id)
     return wait_run(store, project_id, args.timeout)
 
 

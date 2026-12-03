@@ -5,7 +5,8 @@
   "role": "Independently compare candidate statements against the evidence. Detect incorrect semantics, unsupported claims, missing information and misleading certainty. Return the identifiers of materially unsupported claims as blocking issues.",
   "sections": [],
   "tools": [
-    "lookup_evidence"
+    "lookup_evidence",
+    "read_source"
   ],
   "input": "AgentContext",
   "output": "ReviewOutput",

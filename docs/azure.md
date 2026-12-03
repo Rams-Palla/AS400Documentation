@@ -14,6 +14,8 @@ Use `APP_MODE=local` and `AGENT_RUNTIME=direct` in the ignored `config/.env`. Th
 
 Keep `gpt-5-mini` for the program, data, and documentation roles and `gpt-5.1` for evidence review where those deployments are available. Both support structured Responses output and a 400,000-token context window. Source size is handled by member and dependency grouping, section-sized authoring requests, and review batches. For a larger pilot, compare accuracy, unsupported claims, and quota consumption on an SME-labeled sample. Consider an approved deployment such as `gpt-5.2` only if that comparison identifies a reasoning deficit. [Azure model capabilities](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure#azure-openai-models)
 
+Claude remains a candidate for the same source-understanding benchmark. Its Foundry Messages API requires a compatible MAF provider and an approved deployment, region, and data-processing boundary. The current verification path uses the configured Azure OpenAI deployments. [MAF Anthropic provider](https://learn.microsoft.com/agent-framework/agents/providers/anthropic) · [Claude hosting options](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/claude-models-hosting-comparison)
+
 For a workstation POC with key authentication enabled on the model resource, set `AZURE_OPENAI_API_KEY` in the local shell using a masked prompt. The CLI uses the key for that shell session. The deployed Azure workflow still uses managed identity.
 
 ```powershell

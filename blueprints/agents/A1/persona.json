@@ -11,7 +11,8 @@
     "security"
   ],
   "tools": [
-    "lookup_evidence"
+    "lookup_evidence",
+    "read_source"
   ],
   "input": "AgentContext",
   "output": "AnalysisOutput",

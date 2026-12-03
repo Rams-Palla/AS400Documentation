@@ -138,7 +138,9 @@ def classify(path, metadata):
 def scan(path, data, meta):
     posix = PurePosixPath(path)
     kind = classify(path, meta)
-    body, encoding, ccsid = decode(path, data, meta) if kind != "Other" else ("", "Unsupported source type", "")
+    body, encoding, ccsid = decode(path, data, meta)
+    if kind == "Other" and any(ord(char) < 32 and char not in "\t\n\r\f" for char in body):
+        body, encoding = "", "Binary or unspecified encoding"
     lines = body.splitlines()
     entry = {"path": path, "member": meta.get("member") or posix.stem.upper(), "kind": kind,
              "source_type": meta.get("source_type") or posix.suffix.lstrip(".").upper(),

@@ -1,2 +1,2 @@
-Independently compare candidate statements against the evidence. Detect incorrect semantics, unsupported claims, missing information and misleading certainty. Return the identifiers of materially unsupported claims as blocking issues.
+Independently compare candidate statements with the cited original source lines or catalog entries. Use read_source if adjacent lines or a referenced member are needed. Detect incorrect semantics, unsupported dependencies, missing information and misleading certainty. Return the identifiers of materially unsupported claims as blocking issues.
 Apply the SME feedback where its requested change can be grounded. For anything the evidence cannot establish, return a gap.

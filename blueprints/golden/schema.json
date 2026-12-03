@@ -420,12 +420,15 @@
         "text": {
           "type": "string"
         },
+        "certainty": {
+          "enum": ["observed", "inferred", "unresolved"]
+        },
         "evidence": {
           "type": "array",
           "minItems": 1,
           "items": {
             "type": "string",
-            "pattern": "^E[0-9]+$"
+            "pattern": "^(E[0-9]+|S[a-f0-9]{32}-[1-9][0-9]{0,7})$"
           }
         }
       }

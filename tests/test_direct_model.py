@@ -1,4 +1,6 @@
+import asyncio
 import json
+import io
 import os
 import time
 from pathlib import Path
@@ -7,6 +9,8 @@ from zipfile import ZipFile
 import pytest
 
 from app import agents, cli, direct, rework, workflow
+from app.discovery import discover
+from app.source_evidence import SourceEvidence
 from app.store import LocalStore, digest
 
 
@@ -59,6 +63,38 @@ def model_wire(monkeypatch, incomplete_responses):
             assert payload["model"] == "primary"
             assert payload["tools"][0]["name"] == "lookup_evidence"
             output = {"claims": [], "gaps": []}
+            if "dependencies" in schema:
+                output["dependencies"] = []
+                assert "read_source" in {tool["name"] for tool in payload["tools"]}
+        messages = [part["text"] for message in payload["input"] if message.get("role") == "user"
+                    for part in message["content"] if part.get("type") == "input_text"]
+        context = json.loads(messages[0].split("\nReturn one concise")[0])
+        tool_request = False
+        if "dependencies" in schema and context["scope"] == "DEMO/NOHINT.MBR":
+            evidence, = context["evidence"]
+            assert "chosenPgm = 'MISSINGPGM';" in evidence["source"] and not context["static_hints"]
+            if "dependencies" in context["sections"]:
+                output["dependencies"].append({"target": "MISSINGPGM", "category": "program call",
+                                               "target_path": None, "certainty": "unresolved",
+                                               "evidence": [evidence["id"]]})
+            else:
+                output["claims"].append({"section": "rules", "text": "The member sets a target value.",
+                                         "certainty": "observed", "evidence": [evidence["id"]]})
+        if "dependencies" in schema and context["scope"] == "DEMO/TOOLMAIN.MBR" and "dependencies" in context["sections"]:
+            evidence, = context["evidence"]
+            tool_results = [item for item in payload["input"] if item.get("type") == "function_call_output"]
+            if tool_results:
+                related = json.loads(tool_results[0]["output"])
+                assert related["source"] == "**free\nreturn;"
+                output["dependencies"].append({"target": "TARGET", "category": "program call",
+                                               "target_path": related["path"], "certainty": "observed",
+                                               "evidence": [evidence["id"], related["id"]]})
+            else:
+                tool_request = True
+        if "issues" in schema:
+            for claim in context["claims"]:
+                if "MISSINGPGM" in claim["text"]:
+                    assert any("chosenPgm = 'MISSINGPGM';" in row.get("source", "") for row in context["evidence"])
         called.append(payload["model"])
         incomplete = incomplete_responses.get(len(called))
         if incomplete:
@@ -75,6 +111,10 @@ def model_wire(monkeypatch, incomplete_responses):
             result["status"] = "incomplete"
             result["incomplete_details"] = {"reason": "max_output_tokens"}
             result["output"][0]["content"][0]["text"] = '{"claims": [{"text": "partial source content'
+        if tool_request:
+            result["output"] = [{"type": "function_call", "id": "fc_read", "call_id": "call_read",
+                                 "name": "read_source", "arguments": '{"member":"TARGET","line":1}',
+                                 "status": "completed"}]
         return Response(200, json=result)
 
     monkeypatch.setattr(direct, "credential", Identity)
@@ -109,6 +149,21 @@ def test_check_model_handles_truncated_structured_output(model_wire, incomplete_
         assert "partial source content" not in output.err
     else:
         assert len(json.loads(output.out)["roles"]) == 4
+
+
+def test_a2_splits_invalid_source_response_after_model_retry(model_wire, incomplete_responses):
+    incomplete_responses.update({1: 3000, 2: 6000})
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr("DEMO/SPLIT.RPGLE", "**free\n" + "field = 1;\n" * 16)
+    data = buffer.getvalue()
+    discovery = discover(data)
+    sources = SourceEvidence(data, discovery)
+    sections = agents.blueprint("A2")[0]["sections"]
+    contexts = agents.source_contexts(discovery, sources, "", sections, "A2")
+    output, metrics, _ = asyncio.run(agents.remote_analysis("A2", contexts, sources=sources))
+    assert len(output) == 2 and metrics["split_batches"] == 1 and metrics["requests"] == 2
+    assert model_wire == ["primary"] * 4
 
 
 def test_direct_model_source_zip_to_published_release(model_wire, tmp_path, monkeypatch, capsys):
@@ -147,3 +202,35 @@ def test_direct_model_source_zip_to_published_release(model_wire, tmp_path, monk
     assert all(row["requests"] + row["cache_hits"] > 0 for row in roles.values())
     assert all(row["requests"] > 0 and row["input_tokens"] > 0 for row in first["quality"]["model_execution"]["roles"].values())
     assert len(model_wire) > 5
+
+
+def test_ai_first_publishes_dependency_absent_from_regex_hints(model_wire, tmp_path, monkeypatch, capsys):
+    store = LocalStore(tmp_path / "store")
+    monkeypatch.setattr(cli, "get_store", lambda: store)
+    source = tmp_path / "no-hints.zip"
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr("DEMO/NOHINT.MBR", "**free\nchosenPgm = 'MISSINGPGM';\n")
+        archive.writestr("DEMO/TOOLMAIN.MBR", "**free\nchosenPgm = 'TARGET';\n")
+        archive.writestr("DEMO/TARGET.RPGLE", "**free\nreturn;\n")
+    source.write_bytes(buffer.getvalue())
+    assert cli.main(["run", str(source), "--name", "Original source fixture"]) == 0
+    draft = json.loads(capsys.readouterr().out)
+    assert draft["analysis_input"] == "source-v1"
+    assert cli.main(["approve", draft["project"], "--revision", "1"]) == 0
+    capsys.readouterr()
+    assert cli.main(["publish", draft["project"]]) == 0
+    release = json.loads(capsys.readouterr().out)
+    with ZipFile(io.BytesIO(store.read(release["releases"][0]["bundle"]))) as archive:
+        doc = json.loads(archive.read("documentation.json"))
+        html = archive.read("index.html").decode()
+    edges = {edge["target"]: edge for edge in doc["edges"]}
+    edge = edges["MISSINGPGM"]
+    assert edge["resolution"] == "unresolved"
+    assert edge["id"].startswith("S") and edge["path"] == "DEMO/NOHINT.MBR"
+    assert doc["quality"]["claims_by_certainty"]["unresolved"] >= 1
+    assert "MISSINGPGM" in html
+    assert any(ref["sha256"] == digest(b"**free\nchosenPgm = 'MISSINGPGM';\n")
+               for row in doc["traceability"] for ref in row["evidence"])
+    assert edges["TARGET"]["resolved"] == "DEMO/TARGET.RPGLE"
+    assert len(edges["TARGET"]["evidence"]) == 2

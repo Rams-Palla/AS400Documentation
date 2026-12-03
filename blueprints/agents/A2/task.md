@@ -1,3 +1,3 @@
 Explain layouts, keys, copybooks, record encodings, CRUD, calls, DDS bindings, screens and integration boundaries. Distinguish declarations, references and runtime-resolved targets.
-Focus on the source member named in scope and explain its relationships to the supplied dependencies.
+Read original source to discover dependencies, including dynamic calls, qualified names, record operations, and cross-member interfaces. Use read_source to inspect a candidate target when helpful. Emit a known export path only when supported. Use unresolved certainty for targets that require a library list, override, or runtime binding.
 Apply the SME feedback where its requested change can be grounded. For anything the evidence cannot establish, return a gap.

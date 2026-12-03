@@ -2,10 +2,13 @@ import json
 from pathlib import Path
 from zipfile import ZipFile
 
+import pytest
+
 from app import cli, stage
 from app.agents import TITLES, blueprint, contexts_for, run_agent
 from app.discovery import discover, unpack
 from app.intake import snapshot
+from app.source_evidence import SourceEvidence
 from app.store import LocalStore, digest
 
 BENCHMARK = Path(__file__).resolve().parents[1] / "AS400_CLMAPP_Synthetic_Source.zip"
@@ -62,7 +65,17 @@ def test_direct_author_batches_keep_section_evidence_and_overview_context():
 def test_cli_review_handoff_and_version_gated_publication(tmp_path, monkeypatch, capsys):
     store = LocalStore(tmp_path / "store")
     monkeypatch.setattr(cli, "get_store", lambda: store)
-    assert cli.main(["run", str(BENCHMARK), "--name", "Generic IBM i documentation"]) == 0
+    wait_run = cli.wait_run
+
+    def verify_start_notice(active_store, project_id, timeout):
+        notice = capsys.readouterr()
+        assert not notice.out
+        assert f"project {project_id}" in notice.err
+        return wait_run(active_store, project_id, timeout)
+
+    with monkeypatch.context() as start_only:
+        start_only.setattr(cli, "wait_run", verify_start_notice)
+        assert cli.main(["run", str(BENCHMARK), "--name", "Generic IBM i documentation"]) == 0
     first = json.loads(capsys.readouterr().out)
     project = first["project"]
     assert first["status"] == "awaiting_review"
@@ -122,3 +135,26 @@ def test_sftp_handoff_uses_pinned_host_and_get_only(tmp_path, monkeypatch):
     target = stage.stage("fixture.example", "reader", 22, "/exports/application", tmp_path / "staged", key, hosts)
     assert snapshot(target)[2] == "mapped folder"
 
+
+def test_source_lookup_is_archive_scoped_and_verifies_member_hashes(tmp_path):
+    archive = tmp_path / "lookup.zip"
+    with ZipFile(archive, "w") as exported:
+        exported.writestr("A/SHOW.RPGLE", "**free\n" + "c" * 2000 + "\nreturn;\n")
+        exported.writestr("B/SHOW.RPGLE", "**free\nreturn;\n")
+    data = archive.read_bytes()
+    discovery = discover(data)
+    sources = SourceEvidence(data, discovery)
+    assert sources.read("SHOW", 1)["status"] == "ambiguous"
+    assert sources.read("../outside.rpgle", 1)["status"] == "missing"
+    assert sources.read("A/SHOW.RPGLE", 60)["status"] == "unavailable"
+    record = sources.read("A/SHOW.RPGLE", 2)
+    assert sources.resolve(record["id"]) == record and record["start"] == record["end"] == 2
+    fragments = [span for span in sources.spans("A/SHOW.RPGLE") if span.get("column")]
+    assert "".join(span["source"] for span in fragments) == "c" * 2000
+    with pytest.raises(ValueError, match="archive does not match"):
+        SourceEvidence(data + b"extra", discovery)
+    for entry in discovery["inventory"]:
+        if entry["path"] == "A/SHOW.RPGLE":
+            entry["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="member does not match"):
+        SourceEvidence(data, discovery).spans("A/SHOW.RPGLE")

@@ -1,1 +1,4 @@
-{"lookup_evidence":{"read_only":true,"parameters":{"evidence_id":"ID from the current invocation"},"returns":"Bounded source evidence record or a missing indicator"}}
+{
+  "lookup_evidence": {"read_only": true, "parameters": {"evidence_id": "ID from the current invocation"}, "returns": "Bounded evidence record or a missing indicator"},
+  "read_source": {"read_only": true, "parameters": {"member": "Relative export path or unique member name", "line": "One-based line number"}, "returns": "Bounded original source span with stable ID and member hash, or availability status"}
+}

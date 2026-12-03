@@ -1,9 +1,11 @@
 """Run a MAF role against the Azure OpenAI Responses API."""
 import asyncio
+import io
 import os
 import re
 from contextlib import AsyncExitStack
 from urllib.parse import urlsplit
+from zipfile import ZipFile
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -18,6 +20,10 @@ class DirectModelError(RuntimeError):
     """An inference failure with diagnostics safe to persist."""
 
 
+class StructuredOutputError(DirectModelError):
+    """The model returned invalid structured output."""
+
+
 class InvocationResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: str
@@ -25,6 +31,7 @@ class InvocationResult(BaseModel):
     data: dict
     input_tokens: int = Field(ge=0)
     output_tokens: int = Field(ge=0)
+    source_reads: list[str] = Field(default_factory=list)
 
 
 def direct_settings():
@@ -76,14 +83,17 @@ class DirectAgent:
     async def __aexit__(self, *args):
         await self.resources.__aexit__(*args)
 
-    async def invoke(self, payload, *, feedback_routing=False):
+    async def invoke(self, payload, *, feedback_routing=False, sources=None):
         from agent_framework.exceptions import ChatClientException
         from openai import APIConnectionError, APIStatusError
 
-        from .agent_runner import InvalidModelOutput, run_role
+        from .agent_runner import InvalidModelOutput, OutputValidationFailed, run_role
 
         try:
-            result = await run_role(self.role, payload, self.client, self.model, feedback_routing=feedback_routing)
+            result = await run_role(self.role, payload, self.client, self.model,
+                                    feedback_routing=feedback_routing, sources=sources)
+        except OutputValidationFailed as exc:
+            raise StructuredOutputError(f"{self.role} on deployment {self.model}: {exc}") from exc
         except InvalidModelOutput as exc:
             raise DirectModelError(f"{self.role} on deployment {self.model}: {exc}") from exc
         except (ChatClientException, APIStatusError, APIConnectionError) as exc:
@@ -108,19 +118,28 @@ class DirectAgent:
 async def check_model():
     """Verify each approved agent and its deployment using a built-in input."""
     from .agents import AgentContext
+    from .discovery import discover
+    from .source_evidence import SourceEvidence
 
     settings = direct_settings()
-    evidence = {"id": "E1", "path": "DEMO/DOCUMENTATION_CHECK.RPGLE", "start": 1, "end": 1,
-                "category": "branch rule", "statement": "If status equals OPEN, set eligible to true."}
-    claim = {"id": "C1", "section": "rules", "text": evidence["statement"], "evidence": ["E1"]}
+    path = "DEMO/DOCUMENTATION_CHECK.RPGLE"
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr(path, "**free\nif status = 'OPEN';\n  eligible = *on;\nendif;\n")
+    archive = buffer.getvalue()
+    sources = SourceEvidence(archive, discover(archive))
+    evidence, = sources.spans(path)
+    claim = {"id": "C1", "section": "rules", "text": "The OPEN branch sets eligibility on.",
+             "evidence": [evidence["id"]], "certainty": "observed"}
     checks = []
     for role in ROLES:
         section = "database" if role == "A2" else "rules"
-        payload = AgentContext(evidence=[evidence], claims=[claim] if role in {"A3", "A4"} else [],
-                               feedback="", sections=[section], scope="Built-in connectivity check")
+        refs = [{key: value for key, value in evidence.items() if key != "source"}] if role == "A3" else [evidence]
+        payload = AgentContext(evidence=refs, claims=[claim] if role in {"A3", "A4"} else [],
+                               feedback="", sections=[section], scope=path)
         try:
             async with DirectAgent(role, settings) as agent:
-                result = await agent.invoke(payload.model_dump(mode="json"))
+                result = await agent.invoke(payload.model_dump(mode="json"), sources=sources)
         except Exception as exc:
             detail = str(exc) if isinstance(exc, DirectModelError) else type(exc).__name__
             raise RuntimeError(f"{role} on Azure OpenAI failed the live model check ({detail}). "

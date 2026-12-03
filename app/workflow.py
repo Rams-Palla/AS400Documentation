@@ -11,6 +11,7 @@ from .direct import DirectModelError, direct_settings
 from .discovery import discover, unpack
 from .review import approval_ready, feedback_item, feedback_text
 from .rework import recommend
+from .source_evidence import SourceEvidence
 from .store import Conflict, digest, encode
 from .telemetry import record
 
@@ -70,7 +71,8 @@ def add_run(store, project_id, gates, actor, source_sha=None):
         run = {"id": uuid4().hex, "created": timestamp(), "finished": None, "status": "queued",
                "phase": 0, "revision": 1, "attempt": 0, "source": p["source"], "gates": gates,
                "artifacts": {}, "versions": [], "approvals": {}, "history": [], "feedback": {},
-               "error": None, "quality": {}, "dispatch": "pending", "agent_runtime": AGENT_RUNTIME, **model_config}
+               "error": None, "quality": {}, "dispatch": "pending", "agent_runtime": AGENT_RUNTIME,
+               "analysis_input": "source-v1" if AGENT_RUNTIME == "direct" else "facts-v1", **model_config}
         event(run, "run_started", actor)
         p["runs"].append(run)
     return store.edit(project_id, change)
@@ -145,6 +147,12 @@ def execute(store, task, agent=None):
     run = by_run(project, task["run_id"])
     if phase in {"analysis", "documentation", "evidence"}:
         check_run_runtime(run)
+    discovery = None
+    sources = None
+    if phase in {"documentation", "evidence", "assembly"} or phase == "analysis" and agent:
+        discovery = get_input(store, run, "discovery")
+        if run.get("analysis_input") == "source-v1":
+            sources = SourceEvidence(store.read(run["source"]["key"]), discovery)
     started = time.monotonic()
     cache = (store, f'{task["project_id"]}/analysis-cache')
     feedback = "\n".join(text for phase_name, text in run["feedback"].items()
@@ -159,23 +167,22 @@ def execute(store, task, agent=None):
         result = discover(store.read(run["source"]["key"]))
         record("discovery.files", len(result["inventory"]))
     elif phase == "analysis" and agent:
-        result = run_agent(agent, get_input(store, run, "discovery"), [], feedback, cache)
+        result = run_agent(agent, discovery, [], feedback, cache, sources)
         runtime = result["metrics"]
     elif phase == "analysis":
         result = {name: read_json(store, base + f"/{name}-data.json")
                   for name in ("A1", "A2")}
         runtime = {name: result[name]["metrics"] for name in result}
     elif phase in {"documentation", "evidence"}:
-        discovery = get_input(store, run, "discovery")
         if phase == "documentation":
             prior = get_input(store, run, "analysis")
-            result = run_agent("A3", discovery, [prior["A1"], prior["A2"]], feedback, cache)
+            result = run_agent("A3", discovery, [prior["A1"], prior["A2"]], feedback, cache, sources)
         else:
-            result = run_agent("A4", discovery, [get_input(store, run, "documentation")], feedback, cache)
+            result = run_agent("A4", discovery, [get_input(store, run, "documentation")], feedback, cache, sources)
         runtime = result["metrics"]
     elif phase == "assembly":
-        result = assemble(project, get_input(store, run, "discovery"),
-                          get_input(store, run, "documentation"), get_input(store, run, "evidence"))
+        result = assemble(project, discovery, get_input(store, run, "documentation"),
+                          get_input(store, run, "evidence"), sources)
         if run_agent_runtime(run) == "direct":
             provenance = {**run["artifacts"]["analysis"]["runtime"],
                           "A3": run["artifacts"]["documentation"]["runtime"],

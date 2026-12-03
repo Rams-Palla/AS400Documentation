@@ -2,17 +2,18 @@ import asyncio
 import json
 import os
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from contextlib import AsyncExitStack
 from functools import lru_cache
 from itertools import chain
 from math import ceil
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import AGENT_RUNTIME, ROOT
-from .direct import ROLES, RUNTIME as DIRECT_RUNTIME, DirectAgent, DirectModelError, direct_settings
-from .discovery import analysis_groups
+from .direct import ROLES, RUNTIME as DIRECT_RUNTIME, DirectAgent, DirectModelError, StructuredOutputError, direct_settings
+from .discovery import DDS, analysis_groups
 from .store import digest, encode
 from .telemetry import record
 
@@ -36,6 +37,32 @@ class AnalysisOutput(Contract):
     gaps: list[str]
 
 
+Certainty = Literal["observed", "inferred", "unresolved"]
+
+
+class SourceClaim(Claim):
+    certainty: Certainty
+
+
+class SourceAuthorOutput(Contract):
+    claims: list[SourceClaim]
+    gaps: list[str]
+
+
+class Dependency(Contract):
+    target: str
+    category: Literal["program call", "copybook", "file declaration", "record I/O", "logical file base",
+                      "SQL read", "SQL insert", "SQL update", "SQL delete", "SQL constraint",
+                      "batch", "interface", "other"]
+    target_path: str | None
+    certainty: Certainty
+    evidence: list[str]
+
+
+class SourceAnalysisOutput(SourceAuthorOutput):
+    dependencies: list[Dependency]
+
+
 class ReviewIssue(Contract):
     claim_id: str
     severity: str
@@ -54,6 +81,16 @@ class AgentContext(Contract):
     sections: list[str]
     scope: str = ""
     gaps: list[str] = Field(default_factory=list)
+    static_hints: list[dict] = Field(default_factory=list)
+    related_members: list[str] = Field(default_factory=list)
+
+
+def output_contract(role, source_first=False):
+    if role == "A4":
+        return ReviewOutput
+    if source_first:
+        return SourceAuthorOutput if role == "A3" else SourceAnalysisOutput
+    return AnalysisOutput
 
 
 @lru_cache
@@ -144,7 +181,7 @@ def local_analysis(agent_id, discovery, feedback):
     return {"claims": claims, "gaps": gaps}
 
 
-def local_author(discovery, analyses, feedback):
+def local_author(discovery, analyses, feedback, *, include_static=True):
     claims = []
     seen = set()
     for output in analyses:
@@ -152,7 +189,7 @@ def local_author(discovery, analyses, feedback):
             key = (entry["section"], entry["text"], tuple(entry["evidence"]))
             if key not in seen:
                 seen.add(key)
-                claims.append({k: entry[k] for k in ("section", "text", "evidence")})
+                claims.append({k: entry[k] for k in ("section", "text", "evidence", "certainty") if k in entry})
     facts = {fact["path"]: fact for fact in discovery["facts"] if fact["category"] == "inventory"}
     for item in discovery["inventory"]:
         path = item["path"]
@@ -160,23 +197,25 @@ def local_author(discovery, analyses, feedback):
             claims.append(claim("inventory",
                                 f'{item["member"]} · {item["kind"]} · {item["source_area"] or "export root"} · {item["encoding"]}',
                                 facts[path]))
-    for edge in discovery["edges"]:
+    for edge in discovery["edges"] if include_static else ():
         if edge["resolution"] == "unresolved":
             claims.append({"section": "risks", "text": f'{edge["target"]} · {edge["category"]} has no member match in the export.',
                            "evidence": [edge["id"]]})
     return {"claims": claims, "gaps": list(dict.fromkeys(gap for out in analyses for gap in out["gaps"]))}
 
 
-def local_review(discovery, draft):
+def local_review(discovery, draft, sources=None):
     evidence = {row["id"]: row for row in discovery["facts"]}
     claims = draft["claims"]
     issues = []
     for entry in claims:
-        refs = [evidence.get(key) for key in entry["evidence"]]
+        refs = [evidence.get(key) or (sources.resolve(key) if sources is not None else None)
+                for key in entry["evidence"]]
         if not refs or any(ref is None for ref in refs):
             issues.append({"claim_id": entry["id"], "severity": "blocking", "reason": "Missing or unknown evidence identifier."})
         elif entry["section"] in {"rules", "batch", "screens"} and not any(
-                ref["category"] in {"logic", "branch rule", "batch", "screen", "configuration", "program call"} for ref in refs):
+                ref["category"] in {"original source", "logic", "branch rule", "batch", "screen", "configuration",
+                                    "program call"} for ref in refs):
             issues.append({"claim_id": entry["id"], "severity": "review", "reason": "Evidence type may not establish this claim."})
     counts = Counter(entry["section"] for entry in claims)
     gaps = [f"No source-backed finding for {TITLES[s]}." for s in TITLES if s not in {"traceability", "quality"} and not counts[s]]
@@ -197,23 +236,33 @@ def batches(items, limit):
         yield group
 
 
-async def remote_analysis(agent_id, contexts, cache=None):
+async def remote_analysis(agent_id, contexts, cache=None, sources=None):
     settings = direct_settings()
-    lifecycle = blueprint(agent_id)[3]
-    schema = ReviewOutput if agent_id == "A4" else AnalysisOutput
+    assets = blueprint(agent_id)
+    lifecycle = assets[3]
+    schema = output_contract(agent_id, sources is not None)
     totals = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost": None,
               "model": settings["review" if agent_id == "A4" else "primary"], "cache_hits": 0}
     rate = int(os.getenv("FOUNDRY_TPM_PER_LANE", "18000"))
     remaining = 0.0
     outputs = []
+    pending = deque()
+    work = enumerate(contexts, 1)
     async with AsyncExitStack() as resources:
         agent = None
-        for batch_number, context in enumerate(contexts, 1):
+        while (item := pending.popleft() if pending else next(work, None)) is not None:
+            batch_number, context = item
             payload = context.model_dump(mode="json")
+            if sources is None:
+                for name in ("static_hints", "related_members"):
+                    payload.pop(name)
             payload_bytes = encode(payload)
             if cache:
                 store, folder = cache
-                fingerprint = digest(encode([agent_id, "direct", settings, schema.model_json_schema(), payload]))
+                inputs = [agent_id, "direct", settings, schema.model_json_schema(), payload]
+                if sources is not None:
+                    inputs += ["source-v1", sources.archive_sha256, assets]
+                fingerprint = digest(encode(inputs))
                 key = f"{folder}/{agent_id}/{fingerprint}.json"
                 if store.exists(key):
                     outputs.append(schema.model_validate_json(store.read(key)).model_dump())
@@ -226,17 +275,42 @@ async def remote_analysis(agent_id, contexts, cache=None):
             remaining = time.monotonic() + 60 * estimate / rate
             record("agent.model_runs", 1, {"agent": agent_id}, kind="counter")
             try:
-                result = await agent.invoke(payload)
+                result = await agent.invoke(payload, sources=sources)
             except DirectModelError as exc:
+                if (isinstance(exc, StructuredOutputError) and sources is not None
+                        and agent_id == "A2" and len(context.evidence) > 1):
+                    midpoint = len(context.evidence) // 2
+                    for suffix, spans in (("b", context.evidence[midpoint:]), ("a", context.evidence[:midpoint])):
+                        hints = [hint for hint in context.static_hints
+                                 if spans[0]["start"] <= hint["start"] <= spans[-1]["end"]]
+                        child = context.model_copy(update={"evidence": spans, "static_hints": hints})
+                        pending.appendleft((f"{batch_number}{suffix}", child))
+                    totals["split_batches"] = totals.get("split_batches", 0) + 1
+                    record("agent.split_batches", 1, {"agent": agent_id}, kind="counter")
+                    continue
                 raise DirectModelError(f"Batch {batch_number}: {exc}") from exc
             value = schema.model_validate(result.data).model_dump()
             if agent_id != "A4":
-                current = {item["id"] for item in context.evidence}
+                current = {item["id"] for item in context.evidence} | set(result.source_reads)
                 accepted = [entry for entry in value["claims"] if entry["section"] in context.sections
                             and entry["evidence"] and set(entry["evidence"]) <= current]
+                if sources is not None and agent_id in {"A1", "A2"}:
+                    primary = {item["id"] for item in context.evidence if item["path"] == context.scope}
+                    accepted = [entry for entry in accepted if primary.intersection(entry["evidence"])]
+                    valid_dependencies = [edge for edge in value["dependencies"]
+                                          if primary.intersection(edge["evidence"])
+                                          and set(edge["evidence"]) <= current and edge["target"].strip()]
+                    for edge in valid_dependencies:
+                        edge["evidence"].sort(key=lambda key: key not in primary)
+                    if len(valid_dependencies) != len(value["dependencies"]):
+                        value["gaps"].append("Excluded dependencies without an in-scope original source citation.")
+                    value["dependencies"] = valid_dependencies
                 if len(accepted) != len(value["claims"]):
                     value["gaps"].append("Excluded model output outside this invocation's assigned sections or evidence.")
                 value["claims"] = accepted
+            elif sources is not None:
+                claim_ids = {claim["id"] for claim in context.claims}
+                value["issues"] = [issue for issue in value["issues"] if issue["claim_id"] in claim_ids]
             if cache:
                 store.put(key, encode(value))
             outputs.append(value)
@@ -253,8 +327,20 @@ async def remote_analysis(agent_id, contexts, cache=None):
     return outputs, totals, lifecycle["schema_version"]
 
 
-def consolidated_context(discovery, prior, feedback, sections, facts):
-    authored = local_author(discovery, prior, feedback)
+def dependency_claim(edge):
+    target = f'{edge["target"]} · {edge["resolution"]}'
+    if edge["resolved"]:
+        target += f' · {edge["resolved"]}'
+    return {"section": "dependencies", "text": f'{edge["category"]} · {target}',
+            "evidence": edge["evidence"], "certainty": edge["certainty"]}
+
+
+def consolidated_context(discovery, prior, feedback, sections, facts, source_first=False):
+    authored = local_author(discovery, prior, feedback, include_static=not source_first)
+    if source_first:
+        authored["claims"].extend(dependency_claim(edge) for output in prior for edge in output.get("dependencies", []))
+        for entry in authored["claims"]:
+            entry.setdefault("certainty", "observed")
     by_section = defaultdict(list)
     for entry in authored["claims"]:
         by_section[entry["section"]].append(entry)
@@ -300,9 +386,27 @@ def documentation_batches(snapshot, sections):
                                      "Return at most eight concise, complete data points for this section.")
 
 
-def contexts_for(agent_id, discovery, prior, feedback, sections, runtime=None):
+def source_contexts(discovery, sources, feedback, sections, agent_id):
+    linked = {row["primary"]: row["related"] for row in discovery.get("analysis_groups", [])}
+    hints = defaultdict(list)
+    for fact in discovery["facts"]:
+        if fact["category"] != "inventory":
+            hints[fact["path"]].append(fact)
+    for path in sources.index():
+        if agent_id == "A1" and sources.paths[path]["kind"] in DDS:
+            continue
+        for group in batches(sources.spans(path), 6400):
+            optional = [hint for hint in hints[path] if group[0]["start"] <= hint["start"] <= group[-1]["end"]][:6]
+            yield AgentContext(evidence=group, claims=[], feedback=feedback, sections=sections, scope=path,
+                               static_hints=optional, related_members=linked.get(path, [])[:8])
+
+
+def contexts_for(agent_id, discovery, prior, feedback, sections, runtime=None, sources=None):
     facts = {fact["id"]: fact for fact in discovery["facts"]}
     if agent_id in {"A1", "A2"}:
+        if sources is not None:
+            yield from source_contexts(discovery, sources, feedback, sections, agent_id)
+            return
         categories = (set(A1_SECTIONS) | {"operations", "program call"} if agent_id == "A1"
                       else set(A2_SECTIONS))
         by_path = defaultdict(list)
@@ -321,46 +425,87 @@ def contexts_for(agent_id, discovery, prior, feedback, sections, runtime=None):
                                    sections=sections, scope=unit["primary"])
         return
     if agent_id == "A3":
-        snapshot = consolidated_context(discovery, prior, feedback, sections, facts)
+        if sources is not None:
+            for output in prior:
+                for item in [*output["claims"], *output.get("dependencies", [])]:
+                    for key in item["evidence"]:
+                        if key not in facts and (record := sources.resolve(key)):
+                            facts[key] = {k: v for k, v in record.items() if k != "source"}
+        snapshot = consolidated_context(discovery, prior, feedback, sections, facts, sources is not None)
         if runtime == "direct":
             yield from documentation_batches(snapshot, sections)
         else:
             yield snapshot
         return
     all_claims = [claim for result in prior for claim in result["claims"]]
-    for group in batches(all_claims, 3400):
-        ids = dict.fromkeys(key for entry in group for key in entry["evidence"])
-        yield AgentContext(evidence=[facts[key] for key in ids if key in facts],
-                           claims=group, feedback=feedback, sections=list(dict.fromkeys(c["section"] for c in group)))
+    if sources is not None:
+        for entry in all_claims:
+            for key in entry["evidence"]:
+                if key not in facts and (record := sources.resolve(key)):
+                    facts[key] = record
+        rows = [{"claim": entry, "refs": [facts[key] for key in entry["evidence"] if key in facts]}
+                for entry in all_claims]
+        for batch in batches(rows, 8300):
+            group = [row["claim"] for row in batch]
+            refs = {ref["id"]: ref for row in batch for ref in row["refs"]}
+            yield AgentContext(evidence=list(refs.values()), claims=group, feedback=feedback,
+                               sections=list(dict.fromkeys(c["section"] for c in group)))
+    else:
+        for group in batches(all_claims, 3400):
+            ids = dict.fromkeys(key for entry in group for key in entry["evidence"])
+            yield AgentContext(evidence=[facts[key] for key in ids if key in facts],
+                               claims=group, feedback=feedback, sections=list(dict.fromkeys(c["section"] for c in group)))
 
 
-def run_agent(agent_id, discovery, prior, feedback, cache=None):
+def collect_dependencies(outputs, sources):
+    edges = {}
+    for output in outputs:
+        for candidate in output["dependencies"]:
+            target = " ".join(candidate["target"].split())[:200]
+            key = candidate["evidence"][0]
+            span = sources.resolve(key)
+            if not span or not target:
+                continue
+            resolved = candidate["target_path"]
+            resolved = resolved if resolved in sources.paths and candidate["certainty"] == "observed" else ""
+            edge = {"id": key, "path": span["path"], "start": span["start"], "target": target,
+                    "resolved": resolved, "resolution": "export candidate" if resolved else "unresolved",
+                    "category": candidate["category"], "certainty": candidate["certainty"] if resolved else "unresolved",
+                    "evidence": list(dict.fromkeys(candidate["evidence"]))}
+            edges[(key, edge["category"], target, resolved)] = edge
+    return list(edges.values())
+
+
+def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None):
     started = time.monotonic()
     profile, _, _, lifecycle = blueprint(agent_id)
     sections = profile["sections"]
     totals = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost": None, "model": None,
               "cache_hits": 0}
     schema_version = lifecycle["schema_version"]
-    contract = ReviewOutput if agent_id == "A4" else AnalysisOutput
+    contract = output_contract(agent_id, sources is not None)
     if AGENT_RUNTIME == "direct":
-        groups = contexts_for(agent_id, discovery, prior, feedback, sections, AGENT_RUNTIME)
+        groups = contexts_for(agent_id, discovery, prior, feedback, sections, AGENT_RUNTIME, sources)
         first = next(groups, None)
         if first is None:
             first = AgentContext(evidence=[], claims=[], feedback=feedback, sections=sections,
                                  scope="No applicable source evidence or claims were discovered")
         groups = chain((first,), groups)
-        outputs, totals, schema_version = asyncio.run(remote_analysis(agent_id, groups, cache))
+        outputs, totals, schema_version = asyncio.run(remote_analysis(agent_id, groups, cache, sources))
         key = "issues" if agent_id == "A4" else "claims"
         result = {k: [item for output in outputs for item in output[k]] for k in (key, "gaps")}
         if agent_id == "A3":
-            fallback = local_author(discovery, prior, feedback)
+            fallback = local_author(discovery, prior, feedback, include_static=sources is None)
+            if sources is not None:
+                for entry in fallback["claims"]:
+                    entry.setdefault("certainty", "observed")
             covered = {(entry["section"], evidence) for entry in result["claims"] for evidence in entry["evidence"]
                        if entry["section"] in sections}
             result["claims"].extend(entry for entry in fallback["claims"]
                                     if any((entry["section"], evidence) not in covered for evidence in entry["evidence"]))
             result["gaps"].extend(fallback["gaps"])
         if agent_id == "A4":
-            baseline = local_review(discovery, prior[0])
+            baseline = local_review(discovery, prior[0], sources)
             result["issues"].extend(baseline["issues"])
             result["gaps"].extend(baseline["gaps"])
     elif agent_id in {"A1", "A2"}:
@@ -369,10 +514,15 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None):
         result = local_author(discovery, prior, feedback)
     else:
         result = local_review(discovery, prior[0])
+    if sources is not None and agent_id in {"A1", "A2"}:
+        result["dependencies"] = [edge for output in outputs for edge in output["dependencies"]]
     result = contract.model_validate(result).model_dump()
     if agent_id != "A4":
-        known = {f["id"] for f in discovery["facts"]}
-        if agent_id == "A3":
+        known = {f["id"] for f in discovery["facts"]
+                 if sources is None or agent_id == "A3" and f["category"] == "inventory"}
+        if sources is not None:
+            known.update(key for entry in result["claims"] for key in entry["evidence"] if sources.resolve(key))
+        elif agent_id == "A3":
             known &= {key for option in [*prior, local_author(discovery, [], "")]
                       for entry in option["claims"] for key in entry["evidence"]}
         filtered = []
@@ -382,6 +532,22 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None):
                 continue
             filtered.append(entry)
         result["claims"] = [{**entry, "id": f"{agent_id}-{n:05}"} for n, entry in enumerate(filtered, 1)]
+        if sources is not None and agent_id in {"A1", "A2"}:
+            result["dependencies"] = collect_dependencies([result], sources)
+            if agent_id == "A2":
+                result["gaps"].append("Runtime library lists, overrides, and external object bindings require confirmation.")
+        if sources is not None and agent_id == "A3":
+            by_claim = {(entry["text"], tuple(entry["evidence"])): entry["id"] for entry in result["claims"]}
+            edges = {}
+            for output in prior:
+                for edge in output.get("dependencies", []):
+                    entry = dependency_claim(edge)
+                    key = (entry["text"], tuple(entry["evidence"]))
+                    if key not in by_claim:
+                        by_claim[key] = f"A3-{len(result['claims']) + 1:05}"
+                        result["claims"].append({**entry, "id": by_claim[key]})
+                    edges[key] = {**edge, "claim_id": by_claim[key]}
+            result["source_edges"] = list(edges.values())
     result["gaps"] = list(dict.fromkeys(result["gaps"]))
     result["metrics"] = {**totals, "agent": agent_id, "blueprint": profile["version"], "schema": schema_version,
                          "runtime": DIRECT_RUNTIME if AGENT_RUNTIME == "direct" else "Deterministic local runner",

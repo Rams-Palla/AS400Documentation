@@ -16,7 +16,7 @@ from .discovery import DDS, PROGRAMS
 from .store import digest, encode
 
 
-def assemble(project, discovery, author, review):
+def assemble(project, discovery, author, review, sources=None):
     files = {row["path"]: row for row in discovery["inventory"]}
     facts = {fact["id"]: fact for fact in discovery["facts"]}
     issues = review["issues"]
@@ -24,9 +24,12 @@ def assemble(project, discovery, author, review):
     claims = []
     gaps = list(dict.fromkeys(discovery["gaps"] + author["gaps"] + review["gaps"]))
     for entry in author["claims"]:
-        refs = [facts.get(key) for key in entry["evidence"]]
         if entry["id"] in blocked:
             continue
+        for key in entry["evidence"]:
+            if key not in facts and sources is not None and (span := sources.resolve(key)):
+                facts[key] = span
+        refs = [facts.get(key) for key in entry["evidence"]]
         if not refs or any(not f or f["path"] not in files or
                            not 1 <= f["start"] <= f["end"] <= files[f["path"]]["line_count"] for f in refs):
             gaps.append(f"Excluded {entry['id']} due to invalid source citation.")
@@ -35,31 +38,42 @@ def assemble(project, discovery, author, review):
     traces = [{
         "claim_id": c["id"], "section": c["section"], "evidence": [
             {"id": f["id"], "path": f["path"], "start": f["start"], "end": f["end"],
-                "sha256": files[f["path"]]["sha256"]} for f in (facts[key] for key in dict.fromkeys(c["evidence"]))]
+                "sha256": files[f["path"]]["sha256"],
+                **{k: f[k] for k in ("column", "end_column") if k in f}}
+            for f in (facts[key] for key in dict.fromkeys(c["evidence"]))]
     } for c in claims]
     analyzed = {ref["path"] for row in traces if row["section"] != "inventory" for ref in row["evidence"]}
-    scoped = {p for p, i in files.items() if i["kind"] in PROGRAMS | DDS | {"Db2 SQL", "Copybook", "Binder"}}
+    scoped = set(sources.index()) if sources is not None else {
+        p for p, i in files.items() if i["kind"] in PROGRAMS | DDS | {"Db2 SQL", "Copybook", "Binder"}}
+    edges = discovery["edges"]
+    if sources is not None:
+        retained = {c["id"] for c in claims}
+        edges = [edge for edge in author["source_edges"] if edge["claim_id"] in retained]
     coverage = round(100 * len(analyzed & scoped) / len(scoped), 1) if scoped else 0
-    sources = len(files)
+    file_count = len(files)
     score = round(100 * len(claims) / len(author["claims"]), 1) if author["claims"] else 0
-    summary = {"source_files": sources, "scoped_source_members": len(scoped),
+    summary = {"source_files": file_count, "scoped_source_members": len(scoped),
                "members_with_analysis": len(analyzed & scoped), "coverage_percent": coverage,
                "sections": len(SECTIONS), "claims": len(claims), "verified_citations_percent": 100 if claims else 0,
                "quality_score": score, "quality_measure": "Percentage of candidate claims retained after citation and reviewer checks",
                "review_issues": len(issues), "blocking_findings": len(blocked),
-               "unresolved_dependencies": sum(e["resolution"] != "export candidate" for e in discovery["edges"]),
+               "unresolved_dependencies": sum(e["resolution"] != "export candidate" for e in edges),
                "source_kinds": discovery["counts"], "engine": MODE, "agent_runtime": AGENT_RUNTIME,
                "analysis_groups": len(discovery.get("analysis_groups", []))}
+    if sources is not None:
+        summary["analysis_input"] = "original source"
+        summary["analysis_groups"] = len(scoped)
+        summary["claims_by_certainty"] = dict(Counter(c["certainty"] for c in claims))
     sections = []
     for section in SECTIONS:
         key = section["id"]
         selected = [c for c in claims if c["section"] == key]
-        derived = key in {"quality", "traceability"} or key == "inventory" and sources > 0
+        derived = key in {"quality", "traceability"} or key == "inventory" and file_count > 0
         sections.append({**section, "status": "available" if selected or derived else "insufficient evidence",
                          "claims": selected, "reason": "" if selected or derived else
                          "The approved export and verified analysis do not establish this subject."})
     return {"schema": "1.0", "application": project["name"], "source_sha256": discovery["archive_sha256"],
-            "sections": sections, "inventory": list(files.values()), "edges": discovery["edges"],
+            "sections": sections, "inventory": list(files.values()), "edges": edges,
             "traceability": traces, "quality": summary, "review_issues": issues, "gaps": gaps}
 
 
@@ -147,7 +161,9 @@ def render_page(doc, doxygen, graph_names):
             evidence = " · ".join(Link(f'#trace-{claim_id}-{ref["id"]}',
                                       f'{ref["path"]}:{ref["start"]}–{ref["end"]} ({ref["id"]})').html()
                                   for ref in traces[claim_id])
-            claims.append(f'<li id="claim-{esc(claim_id)}" data-search>{esc(claim["text"])}<small class="citations">{evidence}</small></li>')
+            certainty = f'<strong>{esc(claim["certainty"].capitalize())}</strong> · ' if "certainty" in claim else ""
+            claims.append(f'<li id="claim-{esc(claim_id)}" data-search>{certainty}{esc(claim["text"])}'
+                          f'<small class="citations">{evidence}</small></li>')
         body = "<ul>" + "".join(claims) + "</ul>" if claims else ""
         if key == "inventory":
             body = table(["Member", "Kind", "Source path", "Encoding", "CCSID", "Lines", "Duplicate of", "Related analysis"],

@@ -1,6 +1,6 @@
 # Revised AS400 documentation architecture
 
-This implementation follows the revised `AS400_Architectures_Milestones_Targets1.pptx`, especially the four roles and direct model inference described on slides 2–4 and 6–7. The internal POC prioritizes source-to-HTML generation with CLI triggering and structured review. The customer target stages an approved export on a VM or VDI before ingestion.
+This implementation follows `AS400_Architecture_AI_First_Revision.pptx` and `Change in approach.docx`. The CLI POC generates source-backed HTML and supports structured review. The customer target stages an approved export on a VM or VDI before ingestion.
 
 ```mermaid
 flowchart LR
@@ -8,7 +8,7 @@ flowchart LR
     ZIP["Local ZIP or folder"] --> CLI["CLI operator / job trigger"]
     Mapped --> CLI
     CLI --> Controller["Local checkpoints or Azure Durable Functions"]
-    Controller --> Discovery["Deterministic inventory and dependency groups"]
+    Controller --> Discovery["Deterministic source inventory and preservation"]
     Discovery --> A1
     Discovery --> A2
     subgraph Roles["Microsoft Agent Framework roles"]
@@ -25,9 +25,11 @@ flowchart LR
 
 ## Source and agents
 
-The CLI reads a local folder, a read-only mapped export folder, or a local ZIP and stores an immutable ZIP snapshot with a digest. Directory paths, manifest entries, member metadata and encodings flow through the same discovery code. Discovery records a source-centered analysis group with resolved direct dependency candidates for each eligible member. With model execution enabled, A1 and A2 execute concurrently, each processing bounded contexts by member and related dependency. They share the deterministic evidence but apply different prompts and contracts.
+The CLI stores an immutable ZIP snapshot with a digest. Discovery indexes paths, manifest metadata, member encodings, line counts and hashes. A1 and A2 run concurrently and receive bounded original source spans, including members with no parser matches. Parser facts and related paths are supplementary hints. A1 focuses on program behavior, while A2 also examines DDS and discovers dependencies. A1, A2 and A4 can read a limited number of related spans by an exact export path or a unique member name.
 
-A3 uses a bounded, merged application context with A1/A2 findings, evidence, gaps, and SME feedback. In direct mode, it processes that context in smaller requests assigned to one section each. The overview and architecture requests include representative evidence from related sections. Validated upstream findings outside the model's selected coverage are carried into the consolidated artifact. A4 independently reviews that artifact. Python assembly applies the 15-section contract and generates traceability, coverage, and navigable output. Doxygen supplies the reference pages and Graphviz renders source-derived diagrams. The retained citation metric validates identifiers and line ranges. Runtime semantics still require SME or IBM i verification.
+A3 consolidates the findings in section-sized requests and preserves observed, inferred and unresolved findings. A4 independently compares each draft claim with the cited source spans. Python reopens the archived source, checks member hashes and source ranges, and excludes blocking findings and invalid citations. Graphviz uses AI-discovered dependencies that survive review. Doxygen and the Golden Templates render the same 15-section contract. Runtime bindings and other missing facts are recorded for SME review.
+
+New direct-mode runs use source-first analysis. Existing runs retain their original analysis input and can complete review or publication without recomputing earlier artifacts. Deterministic mode remains available for offline tests.
 
 ## Review and ownership
 

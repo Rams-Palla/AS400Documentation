@@ -14,7 +14,7 @@ $env:APP_DATA = '.runtime/headless'
 .\.venv\Scripts\python.exe -m app.cli run AS400_CLMAPP_Synthetic_Source.zip --name 'CLMAPP'
 ```
 
-To use a local or mapped folder, pass its root in place of the ZIP. The CLI preserves relative member paths and the export manifest in the snapshot. It reports the project ID, run status, current revision, and artifact keys. Use the project ID in subsequent commands.
+To use a local or mapped folder, pass its root in place of the ZIP. The CLI preserves relative member paths and the export manifest in the snapshot. It prints the project and run IDs as soon as the run is registered. Use the project ID with `status` in a second terminal while the run is processing. The original command writes its JSON report to standard output when it reaches a review gate, a terminal state, or its wait limit.
 
 ```powershell
 $project = '<project-id-from-run>'
@@ -59,5 +59,5 @@ $demoProject = (Get-Content samples/execution-results.json -Raw | ConvertFrom-Js
 
 ## Enable Azure model execution
 
-The four code-first MAF agents call Azure OpenAI directly. To enable them locally, copy the settings from `config/.env.example`, set the model endpoint and deployment names, and sign in with Azure CLI or set a local API key. Run `python -m app.cli check-model` before selecting your ZIP. Local deterministic mode remains available for testing. [Azure setup and verification](docs/azure.md#direct-azure-openai)
+The four code-first MAF agents call Azure OpenAI directly. In new direct-mode runs, A1 and A2 interpret original source spans, and A4 checks the authored claims against those spans. To enable them locally, copy the settings from `config/.env.example`, set the model endpoint and deployment names, and sign in with Azure CLI or set a local API key. Run `python -m app.cli check-model` before selecting your ZIP. Local deterministic mode remains available for testing. [Azure setup and verification](docs/azure.md#direct-azure-openai)
 
