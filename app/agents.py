@@ -15,6 +15,8 @@ from .foundry import RUNTIME, HostedAgent, hosted_settings
 from .store import digest, encode
 from .telemetry import record
 
+OPENAI_RUNTIME = "Azure OpenAI direct"
+
 BLUEPRINT = ROOT / "blueprints"
 SECTIONS = json.loads((BLUEPRINT / "golden/sections.json").read_text(encoding="utf-8"))
 TITLES = {section["id"]: section["title"] for section in SECTIONS}
@@ -304,6 +306,69 @@ def contexts_for(agent_id, discovery, prior, feedback, sections):
                            claims=group, feedback=feedback, sections=list(dict.fromkeys(c["section"] for c in group)))
 
 
+def openai_run(agent_id, contexts, cache=None):
+    from openai import AzureOpenAI
+    endpoint = os.getenv("AZURE_OPENAI_ENDPOINT", "").rstrip("/")
+    key = os.getenv("AZURE_OPENAI_KEY", "")
+    primary = os.getenv("AZURE_OPENAI_MODEL", "gpt-4o")
+    review = os.getenv("AZURE_OPENAI_REVIEW_MODEL", primary)
+    model = review if agent_id == "A4" else primary
+    api_version = os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview")
+    if not endpoint or not key:
+        raise RuntimeError("AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_KEY are required for openai runtime.")
+    # Normalize endpoint to base host — strips /openai/v1/responses or any path
+    # Works for both https://resource.openai.azure.com/
+    # and https://resource.services.ai.azure.com/openai/v1/responses
+    from urllib.parse import urlsplit
+    parts = urlsplit(endpoint)
+    base_url = f"{parts.scheme}://{parts.netloc}"
+    client = AzureOpenAI(azure_endpoint=base_url, api_key=key, api_version=api_version)
+    schema = ReviewOutput if agent_id == "A4" else AnalysisOutput
+    profile, prompt, _, lifecycle = blueprint(agent_id)
+    totals = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "estimated_cost": None,
+              "model": model, "cache_hits": 0}
+    outputs = []
+    total_contexts = len(contexts)
+    for i, context in enumerate(contexts, 1):
+        print(f"  [{agent_id}] {i}/{total_contexts} — {context.scope or 'batch'}", flush=True)
+        payload = context.model_dump(mode="json")
+        if cache:
+            store, folder = cache
+            fingerprint = digest(encode([agent_id, model, schema.model_json_schema(), payload]))
+            key_path = f"{folder}/{agent_id}/{fingerprint}.json"
+            if store.exists(key_path):
+                outputs.append(schema.model_validate_json(store.read(key_path)).model_dump())
+                totals["cache_hits"] += 1
+                continue
+        try:
+            response = client.beta.chat.completions.parse(
+                model=model,
+                messages=[
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                ],
+                response_format=schema,
+                max_completion_tokens=560 if agent_id == "Rework" else 16000 if agent_id == "A3" else 8000,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"OpenAI API call failed for {agent_id}: {type(exc).__name__}: {exc}") from exc
+        value = schema.model_validate(response.choices[0].message.parsed).model_dump()
+        usage = response.usage
+        totals["requests"] += 1
+        totals["input_tokens"] += usage.prompt_tokens if usage else 0
+        totals["output_tokens"] += usage.completion_tokens if usage else 0
+        if agent_id != "A4":
+            current = {item["id"] for item in context.evidence}
+            accepted = [e for e in value["claims"] if e["evidence"] and set(e["evidence"]) <= current]
+            if len(accepted) != len(value["claims"]):
+                value["gaps"].append("Excluded model output with evidence outside this invocation's input.")
+            value["claims"] = accepted
+        if cache:
+            store.put(key_path, encode(value))
+        outputs.append(value)
+    return outputs, totals, lifecycle["schema_version"]
+
+
 def run_agent(agent_id, discovery, prior, feedback, cache=None, release=None):
     started = time.monotonic()
     profile, _, _, lifecycle = blueprint(agent_id)
@@ -312,9 +377,12 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, release=None):
               "cache_hits": 0}
     schema_version = lifecycle["schema_version"]
     contract = ReviewOutput if agent_id == "A4" else AnalysisOutput
-    if AGENT_RUNTIME == "foundry":
-        groups = contexts_for(agent_id, discovery, prior, feedback, sections)
-        outputs, totals, schema_version = asyncio.run(foundry(agent_id, groups, cache, release))
+    if AGENT_RUNTIME in {"foundry", "openai"}:
+        groups = list(contexts_for(agent_id, discovery, prior, feedback, sections))
+        if AGENT_RUNTIME == "foundry":
+            outputs, totals, schema_version = asyncio.run(foundry(agent_id, groups, cache, release))
+        else:
+            outputs, totals, schema_version = openai_run(agent_id, groups, cache)
         key = "issues" if agent_id == "A4" else "claims"
         result = {k: [item for output in outputs for item in output[k]] for k in (key, "gaps")}
         if agent_id == "A3":
@@ -349,7 +417,7 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, release=None):
         result["claims"] = [{**entry, "id": f"{agent_id}-{n:05}"} for n, entry in enumerate(filtered, 1)]
     result["gaps"] = list(dict.fromkeys(result["gaps"]))
     result["metrics"] = {**totals, "agent": agent_id, "blueprint": profile["version"], "schema": schema_version,
-                         "runtime": RUNTIME if AGENT_RUNTIME == "foundry" else "Deterministic local runner",
+                         "runtime": RUNTIME if AGENT_RUNTIME == "foundry" else OPENAI_RUNTIME if AGENT_RUNTIME == "openai" else "Deterministic local runner",
                          "duration_ms": round((time.monotonic() - started) * 1000)}
     record("agent.duration", result["metrics"]["duration_ms"], {"agent": agent_id}, unit="ms")
     record("agent.input_tokens", totals["input_tokens"], {"agent": agent_id}, kind="counter")

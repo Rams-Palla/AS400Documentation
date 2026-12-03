@@ -351,7 +351,7 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
 
 
 def error_code(exc):
-    return {"type": type(exc).__name__, "message": "Phase execution failed. Check service diagnostics and retry configuration."}
+    return {"type": type(exc).__name__, "message": str(exc)}
 
 
 def local_tick(store, project_id=None):
