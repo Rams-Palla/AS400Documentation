@@ -9,8 +9,8 @@ MODE = os.getenv("APP_MODE", "local")
 if MODE not in {"local", "azure"}:
     raise RuntimeError("APP_MODE must be local or azure.")
 AGENT_RUNTIME = os.getenv("AGENT_RUNTIME", "direct" if MODE == "azure" else "deterministic")
-if AGENT_RUNTIME not in {"deterministic", "direct"} or MODE == "azure" and AGENT_RUNTIME != "direct":
-    raise RuntimeError("AGENT_RUNTIME must be deterministic or direct. Azure mode requires direct.")
+if AGENT_RUNTIME not in {"deterministic", "direct", "foundry", "openai"} or MODE == "azure" and AGENT_RUNTIME not in {"direct", "foundry"}:
+    raise RuntimeError("AGENT_RUNTIME must be deterministic, direct, foundry, or openai. Azure mode requires direct or foundry.")
 DATA = Path(os.getenv("APP_DATA", str(ROOT / ".runtime/headless"))).resolve()
 MAX_ARCHIVE = 25 * 1024 * 1024
 MAX_EXPANDED = 100 * 1024 * 1024
