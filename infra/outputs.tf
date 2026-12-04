@@ -27,5 +27,5 @@ output "agent_model_deployment" {
 }
 
 output "review_model_deployment" {
-  value = try(azurerm_cognitive_deployment.review[0].name, "")
+  value = azurerm_cognitive_deployment.review[0].name
 }

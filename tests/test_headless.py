@@ -62,6 +62,54 @@ def test_direct_author_batches_keep_section_evidence_and_overview_context():
     assert any(batch.sections == ["architecture"] and batch.claims for batch in batches)
 
 
+def test_direct_author_batches_all_findings_past_old_input_cutoff():
+    discovery = {"inventory": [], "facts": [], "edges": [], "gaps": []}
+    claims = [{"section": "programs", "text": f"Finding {number}: " + "description " * 50, "evidence": []}
+              for number in range(150)]
+    prior = [{"claims": claims, "gaps": []}]
+    batches = contexts_for("A3", discovery, prior, "", ["programs"], "direct")
+    assert [claim for batch in batches for claim in batch.claims] == claims
+
+
+def test_published_maintenance_reference_keeps_source_round_trip_and_impact(tmp_path, monkeypatch, capsys):
+    store = LocalStore(tmp_path / "store")
+    monkeypatch.setattr(cli, "get_store", lambda: store)
+    source = tmp_path / "maintenance.zip"
+    with ZipFile(source, "w") as archive:
+        archive.writestr("DEMO/QCLSRC/TOP.CLLE", "PGM\nCALL PGM(MIDDLE)\nMONMSG MSGID(CPF0000)\nENDPGM\n")
+        archive.writestr("DEMO/QCLSRC/MIDDLE.CLLE", "PGM\nCALL PGM(ACCOUNT)\nENDPGM\n")
+        archive.writestr("DEMO/QRPGLESRC/ACCOUNT.RPGLE",
+                         "**free\ndcl-pi *n packed(7:0);\n  id char(12) const;\nend-pi;\nreturn 0;\n")
+    assert cli.main(["run", str(source)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    project = result["project"]
+    assert cli.main(["approve", project, "--revision", "1"]) == 0
+    capsys.readouterr()
+    assert cli.main(["publish", project]) == 0
+    release = json.loads(capsys.readouterr().out)["releases"][0]
+    output = tmp_path / "maintenance-release.zip"
+    assert cli.main(["export", project, str(output)]) == 0
+    with ZipFile(output) as archive:
+        artifact = json.loads(archive.read("documentation.json"))
+        assert len(artifact["sections"]) == 15 and artifact["quality"]["validated_links"] > 0
+        reference = artifact["maintenance"]
+        account = next(row for row in reference["members"] if row["member"] == "ACCOUNT")
+        assert account["impact"] == ["DEMO/QCLSRC/MIDDLE.CLLE", "DEMO/QCLSRC/TOP.CLLE"]
+        contract, = account["contracts"]
+        assert contract["returns"] == "packed(7:0)"
+        assert contract["parameters"] == [{"name": "ID", "type": "CHAR(12)", "line": 3,
+                                            "passing": "Read-only reference", "direction": "Input"}]
+        assert any(row["messages"] == ["CPF0000"] for row in reference["runbook"])
+        object_html = archive.read(f'maintenance/{account["id"]}.html').decode()
+        source_path = next(name for name in archive.namelist() if name.startswith("source/")
+                           and b"ACCOUNT.RPGLE</h1>" in archive.read(name))
+        assert f'../{source_path}#L3' in object_html
+        source_html = archive.read(source_path).decode()
+        assert f'maintenance/{account["id"]}.html#{contract["symbol"]}' in source_html
+        assert '<span class="syntax-token">dcl-pi</span>' in source_html
+        assert archive.testzip() is None and artifact["source_sha256"] == result["source"]["sha256"]
+
+
 def test_cli_review_handoff_and_version_gated_publication(tmp_path, monkeypatch, capsys):
     store = LocalStore(tmp_path / "store")
     monkeypatch.setattr(cli, "get_store", lambda: store)

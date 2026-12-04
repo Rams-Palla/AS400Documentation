@@ -28,7 +28,7 @@ class SourceEvidence:
 
         self.spans = lru_cache(maxsize=128)(self._spans)
 
-    def _spans(self, path):
+    def lines(self, path):
         row = self.paths[path]
         raw = self.files[path]
         if digest(raw) != row["sha256"]:
@@ -39,13 +39,17 @@ class SourceEvidence:
         lines = body.splitlines()
         if len(lines) != row["line_count"]:
             raise ValueError("Decoded source line count does not match the inventory.")
+        return lines
+
+    def _spans(self, path):
+        lines = self.lines(path)
         records = []
         source_id = digest(path.encode())[:32]
 
         def put(first, last, code, column=None):
             record = {"id": f"S{source_id}-{len(records) + 1}", "category": "original source",
                       "path": path, "start": first, "end": last, "source": code,
-                      "sha256": row["sha256"]}
+                      "sha256": self.paths[path]["sha256"]}
             if column is not None:
                 record.update(column=column, end_column=column + len(code) - 1)
             records.append(record)

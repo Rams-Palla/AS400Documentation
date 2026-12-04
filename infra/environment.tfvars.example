@@ -6,4 +6,4 @@ operator_principal_id   = "00000000-0000-0000-0000-000000000000"
 workflow_audience      = "api://00000000-0000-0000-0000-000000000000"
 primary_model_sku      = "Standard"
 primary_model_capacity = 50
-# review_model_version = "<approved GPT-5.1 version available in region>"
+# review_model_version = "2025-11-13"

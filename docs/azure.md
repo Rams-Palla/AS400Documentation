@@ -7,12 +7,14 @@ The CLI and Durable Functions run the same Microsoft Agent Framework roles, prom
 | Required setting | Where to find it |
 |---|---|
 | `AZURE_OPENAI_ENDPOINT` | Copy the parent resource endpoint from **Azure Portal → as-400-proj → Keys and Endpoint → Foundry** (or copy the OpenAI resource endpoint from the OpenAI tab). Example `https://as-400-proj.services.ai.azure.com`. The client adds `/openai/v1/`; the endpoint can already include that suffix. |
-| `AZURE_OPENAI_DEPLOYMENT` | In Foundry **Build → Models**, copy the actual Azure OpenAI deployment name, such as `gpt-5-mini`. Use a deployment that supports the Responses API and structured outputs. |
-| Microsoft Entra identity | Sign in with Azure CLI locally. Ask the administrator to grant **Cognitive Services OpenAI User** on the parent model resource **as-400-proj**. The Azure pipeline grants that role to the Durable Functions managed identity in direct mode. No API key is required. |
+| Deployments | In Foundry **Build → Models**, deploy Azure OpenAI `gpt-5-mini` under that exact name for A1–A3 and `gpt-5.1` under that exact name for A4. The CLI rejects other deployment settings. Confirm the underlying model in Foundry for any deployment created outside Terraform. |
+| Inference credential | Use a model-resource key for local execution, or sign in with Azure CLI as an identity with **Cognitive Services OpenAI User** for keyless inference. Terraform provisions the keyless permission for the workflow identity. |
 
-Use `APP_MODE=local` and `AGENT_RUNTIME=direct` in the ignored `config/.env`. The optional `AZURE_OPENAI_REVIEW_DEPLOYMENT` uses a separate deployment for A4 and otherwise shares the primary deployment. Both deployments can use the same Responses endpoint and resource credential. The client accepts the full `/openai/v1/responses` URL as well. Use network access approved for the resource when it is private. [Azure OpenAI Responses authentication](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/responses?view=rest-microsoft-foundry-v1#authentication)
+Use `APP_MODE=local` and `AGENT_RUNTIME=direct` in the ignored `config/.env`. Both deployments use the same model resource endpoint. The client accepts the full `/openai/v1/responses` URL. A resource key authenticates inference without an Azure CLI sign-in. [Azure OpenAI Responses authentication](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/responses?view=rest-microsoft-foundry-v1#authentication)
 
-Keep `gpt-5-mini` for the program, data, and documentation roles and `gpt-5.1` for evidence review where those deployments are available. Both support structured Responses output and a 400,000-token context window. Source size is handled by member and dependency grouping, section-sized authoring requests, and review batches. For a larger pilot, compare accuracy, unsupported claims, and quota consumption on an SME-labeled sample. Consider an approved deployment such as `gpt-5.2` only if that comparison identifies a reasoning deficit. [Azure model capabilities](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure#azure-openai-models)
+The model assignments are fixed for direct runs. Source size is managed with member and dependency grouping, section-sized authoring requests, and review batches. Evaluate any proposed model change against an SME-labeled sample and obtain explicit approval before changing the assignments.
+
+The CLI reports tokens consumed by each role. There is no application-level output token cap or overall pipeline token budget. Each direct request disables automatic input truncation, and the application processes source and findings in batches. If Azure returns incomplete output or reports an oversized request, the pipeline can split a batch and retry. Azure's deployment limits and quotas still apply.
 
 Claude remains a candidate for the same source-understanding benchmark. Its Foundry Messages API requires a compatible MAF provider and an approved deployment, region, and data-processing boundary. The current verification path uses the configured Azure OpenAI deployments. [MAF Anthropic provider](https://learn.microsoft.com/agent-framework/agents/providers/anthropic) · [Claude hosting options](https://learn.microsoft.com/azure/foundry/foundry-models/concepts/claude-models-hosting-comparison)
 
@@ -42,7 +44,7 @@ $project = '<project ID printed by run>'
 .\.venv\Scripts\python.exe -m app.cli serve $project --port 8001
 ```
 
-Start the ZIP run after `check-model` succeeds for A1–A4 and Rework. This check sends only a built-in fixture, validates structured responses, and requires nonzero token usage for every role. Confirm the new run's source hash, deployment names, positive request counts, and token totals under `quality.model_execution.roles` in `status` and `documentation.json`. Approve only after reviewing the exported draft. Use `status` to select the actual revision after a retry or rework.
+Start the ZIP run after `check-model` succeeds for A1–A4. This check sends only a built-in fixture, validates structured responses, and requires nonzero token usage for every role. Confirm the new run's source hash, deployment names, positive request counts, and token totals under `quality.model_execution.roles` in `status` and `documentation.json`. Approve only after reviewing the exported draft. Use `status` to select the actual revision after a retry or rework.
 
 The Azure pipeline builds the workflow and processing images and provisions the model deployment with Terraform. Historical Hosted Agent records and exported bundles remain readable. When upgrading an existing Azure environment, review the Terraform plan for removal of obsolete Hosted Agent role assignments and use a direct-capable image for rollback.
 
@@ -72,7 +74,7 @@ Terraform provisions the workflow Function App, processing job, separate artifac
 | Run mode | Values and authentication |
 |---|---|
 | Deterministic localhost | Use the defaults. Source ZIP or folder and the rendering tools are local inputs. |
-| Local CLI with direct Azure models | Set `AGENT_RUNTIME=direct`, `AZURE_OPENAI_ENDPOINT`, and `AZURE_OPENAI_DEPLOYMENT`. Sign in as a user with Cognitive Services OpenAI User on the model resource. |
+| Local CLI with direct Azure models | Set `AGENT_RUNTIME=direct` and `AZURE_OPENAI_ENDPOINT`. Configure either Entra inference access or a local resource key. |
 | Azure operator VM | Set `APP_MODE=azure`, `AZURE_CLIENT_ID`, `ARTIFACT_ACCOUNT`, `WORKFLOW_URL`, and `WORKFLOW_AUDIENCE`. Use the assigned VM managed identity. |
 
 The deployment injects workflow, storage, and model settings into the relevant services. The sample `config/.env.example` contains the workstation direct-runtime values. Azure authentication uses identity tokens and federation. For SSH intake, provide a path to the credential on the operator VM through your approved secret retrieval process. [Microsoft Foundry authentication](https://learn.microsoft.com/azure/foundry/concepts/authentication-authorization-foundry)

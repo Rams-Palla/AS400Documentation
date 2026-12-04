@@ -4,7 +4,7 @@ import json
 
 from pydantic import ValidationError
 
-from .agents import AgentContext, blueprint, output_contract
+from .agents import AgentContext, blueprint, output_contract, section_template
 from .config import ROOT
 from .direct import InvocationResult
 from .rework import ReworkInput, ReworkPlan
@@ -30,6 +30,9 @@ def make_agent(role, context, client, feedback_routing, sources, source_reads):
         prompt = f"{instructions}\n\nFor this request, perform only the feedback routing task below.\n{task}"
         return Agent(client=client, name=role, instructions=prompt), ReworkPlan
     profile, prompt, tool_registry, _ = blueprint(role)
+    if role == "A3" and sources is not None:
+        prompt += "\n\nUse the assigned Golden Templates as the content and depth contract. Examples illustrate style only.\n"
+        prompt += "\n\n".join(section_template(section) for section in context.sections)
     allowed = {entry["id"]: entry for entry in context.evidence}
 
     def lookup_evidence(evidence_id: str) -> str:
@@ -63,7 +66,6 @@ async def run_role(role, payload, client, model, *, feedback_routing=False, sour
     context = (ReworkInput if feedback_routing else AgentContext).model_validate(payload)
     source_reads = []
     agent, schema = make_agent(role, context, client, feedback_routing, sources, source_reads)
-    budget = 560 if feedback_routing else 3000
     for attempt in range(2):
         prompt = context.model_dump_json()
         if attempt:
@@ -75,10 +77,15 @@ async def run_role(role, payload, client, model, *, feedback_routing=False, sour
         try:
             async with asyncio.timeout(140):
                 response = await agent.run(prompt, options={
-                    "response_format": schema, "store": False, "max_tokens": budget * (attempt + 1),
+                    "response_format": schema, "store": False, "truncation": "disabled",
                 })
             if str(response.finish_reason) == "content_filter":
                 raise InvalidModelOutput("Azure filtered the model response.")
+            if str(response.finish_reason) == "length":
+                if attempt:
+                    raise OutputValidationFailed("Azure reached its response token limit after one retry.")
+                record("agent.validation_retries", 1, {"agent": role}, kind="counter")
+                continue
             result = (schema.model_validate(response.value) if response.value is not None
                       else schema.model_validate_json(response.text))
         except (ChatClientException, ValidationError) as exc:

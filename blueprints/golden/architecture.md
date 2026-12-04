@@ -5,3 +5,11 @@ Components, boundaries and directed interactions.
 {{claims}}
 
 {{gaps}}
+
+## Content contract
+
+Components; direction of interactions; runtime boundaries.
+
+## Illustrative sample
+
+The inquiry program reads the account file and writes the detail record to the display.

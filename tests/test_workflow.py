@@ -128,3 +128,39 @@ def test_feedback_phase_eligibility_and_priority():
     assert local_plan("Fix the broken hyperlinks in the HTML.", eligible).phase == "assembly"
     assert local_plan("Make it better.", eligible).phase is None
     assert local_plan("Rerun assembly.", ["ingestion", "discovery"]).phase is None
+def test_consolidated_graph_keeps_deep_and_cyclic_relationships_with_canonical_ids():
+    from app.assembly import consolidated_graph, dot_source
+
+    paths = [f"{library}/SAME.PF" for library in ("A", "B", "C", "D", "E")]
+    inventory = [{"path": path, "member": "SAME", "library": path[0], "kind": "Physical file"} for path in paths]
+    edges = [{"id": str(n), "path": source, "resolved": target, "category": "SQL constraint", "start": n,
+              "resolution": "export candidate"}
+             for n, (source, target) in enumerate(zip(paths, [*paths[1:], paths[0]]), 1)]
+    edges.append({**edges[0], "id": "duplicate-declaration", "start": 8})
+    graph = consolidated_graph(edges, "database", inventory)
+    assert len({node["id"] for node in graph["nodes"]}) == 5
+    assert len(graph["connections"]) == 5
+    assert len(graph["connections"][0]["evidence"]) == 2
+    assert dot_source(graph).count(" -> ") == 5
+
+
+def test_layout_fields_and_db2_foreign_keys_preserve_distinct_entities_in_one_member():
+    from app.assembly import consolidated_graph
+    from app.catalog import declared_layouts
+
+    source = [
+        "CREATE TABLE DEMO.ACCOUNT (ID CHAR(12), BALANCE DECIMAL(11, 2));",
+        "-- CREATE TABLE DEMO.FALSE_TABLE (COL CHAR(1));",
+        "CREATE TABLE DEMO.PAYMENT (ACCT CHAR(12),",
+        "  MEMO VARCHAR(60) DEFAULT 'REFERENCES SOME_OTHER_TABLE',",
+        "  CONSTRAINT ACCT_FK FOREIGN KEY (ACCT) REFERENCES DEMO.ACCOUNT (ID));",
+    ]
+    path = "DEMO/TABLES.SQL"
+    layouts = [{**layout, "id": f"layout-{index}"}
+               for index, layout in enumerate(declared_layouts(path, source, "Db2 SQL", "TABLES"))]
+    assert [layout["name"] for layout in layouts] == ["DEMO.ACCOUNT", "DEMO.PAYMENT"]
+    assert layouts[0]["fields"][1] == {"name": "BALANCE", "type": "DECIMAL", "size": "11", "scale": "2", "line": 1}
+    assert layouts[1]["references"] == [{"target": "DEMO.ACCOUNT", "line": 5}]
+    graph = consolidated_graph([], "database", [{"path": path, "kind": "Db2 SQL"}], layouts)
+    assert len(graph["nodes"]) == 2 and len(graph["connections"]) == 1
+    assert graph["connections"][0]["evidence"][0]["line"] == 5

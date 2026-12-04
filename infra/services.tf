@@ -6,7 +6,7 @@ locals {
   direct_model_settings = {
     AZURE_OPENAI_ENDPOINT          = local.model_endpoint
     AZURE_OPENAI_DEPLOYMENT        = azurerm_cognitive_deployment.primary.name
-    AZURE_OPENAI_REVIEW_DEPLOYMENT = try(azurerm_cognitive_deployment.review[0].name, "")
+    AZURE_OPENAI_REVIEW_DEPLOYMENT = azurerm_cognitive_deployment.review[0].name
   }
   common = {
     APP_MODE                              = "azure"

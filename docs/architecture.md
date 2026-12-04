@@ -27,7 +27,21 @@ flowchart LR
 
 The CLI stores an immutable ZIP snapshot with a digest. Discovery indexes paths, manifest metadata, member encodings, line counts and hashes. A1 and A2 run concurrently and receive bounded original source spans, including members with no parser matches. Parser facts and related paths are supplementary hints. A1 focuses on program behavior, while A2 also examines DDS and discovers dependencies. A1, A2 and A4 can read a limited number of related spans by an exact export path or a unique member name.
 
-A3 consolidates the findings in section-sized requests and preserves observed, inferred and unresolved findings. A4 independently compares each draft claim with the cited source spans. Python reopens the archived source, checks member hashes and source ranges, and excludes blocking findings and invalid citations. Graphviz uses AI-discovered dependencies that survive review. Doxygen and the Golden Templates render the same 15-section contract. Runtime bindings and other missing facts are recorded for SME review.
+A3 receives the assigned Golden Template and its illustrative sample for each section. It groups program descriptions and rules by business capability, consolidates related findings, and preserves observed, inferred and unresolved certainty. A4 compares draft claims with cited source spans. Python checks member hashes and ranges, excludes blocking claims, validates local links, and publishes cited source excerpts alongside the manual. The record catalog extracts explicit DDS and SQL declarations. Graphviz and the relationship tables consolidate reviewed dependencies and uniquely resolved declared references. Doxygen and HTML render the same 15-section contract. Runtime bindings and unknown record attributes remain gaps for SME review.
+
+The interactive CLI calls the same local or Durable workflow actions as the separate commands. A revision-specific review gate precedes publication. Section rework uses an earlier authored artifact as its base, runs A3 for the selected section, and carries forward A4 findings for untouched claims when a prior review is available. Assembly and publication always operate on the complete revised document.
+
+## Manager review coverage
+
+| Requirements | Implementation and validation |
+| --- | --- |
+| IMP-01–08 | A1 identifies functional units and capability names. A3 writes named, evidence-linked paragraphs and rules. The HTML indexes features and links rule groups, technical units, and cited source lines. The simulated Responses integration exercises this navigation and section rework. |
+| IMP-09–13 | The record catalog extracts DDS and SQL declarations. The graph consolidates evidence for directed relationships on unique nodes and retains cyclic and multi-hop connections. Tests cover same-name members across libraries and distinct SQL tables in one member. |
+| IMP-14 | The SVG and accompanying relationship table use the consolidated graph. Visual comparison with the manager's referenced example requires that example. |
+| IMP-15–18 | A3 uses the 15 versioned content contracts and illustrative examples, with an independently reviewed revision path for an individual authored section. The contracts are ready for SME review. |
+| IMP-19–20 | The published HTML supports searching for features and fields, navigation to source excerpts, and inspection of section gaps, coverage, and validated links. |
+
+For the same `sourcefiles.zip` digest as the earlier direct draft, the refreshed full local run published 15 sections with 62 record layouts, 334 field declarations, and 12,161 checked links. The earlier draft did not have structured functional indexes, record catalogs or consolidated relationship views. The refreshed local run verifies structural changes and the approval flow. Live model validation returned HTTP 401, so semantic comparison of two live runs remains pending.
 
 New direct-mode runs use source-first analysis. Existing runs retain their original analysis input and can complete review or publication without recomputing earlier artifacts. Deterministic mode remains available for offline tests.
 

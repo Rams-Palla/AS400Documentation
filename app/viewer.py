@@ -1,12 +1,14 @@
 """Serve a single generated documentation bundle on loopback."""
 import io
 import mimetypes
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
 
 
-def serve_bundle(data, port):
+@contextmanager
+def documentation_server(data, port):
     with ZipFile(io.BytesIO(data)) as archive:
         assets = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
 
@@ -38,6 +40,11 @@ def serve_bundle(data, port):
             self.send_asset(False)
 
     with ThreadingHTTPServer(("127.0.0.1", port), DocumentationHandler) as server:
+        yield server
+
+
+def serve_bundle(data, port):
+    with documentation_server(data, port) as server:
         print(f"Documentation available at http://127.0.0.1:{server.server_port}/", flush=True)
         try:
             server.serve_forever()

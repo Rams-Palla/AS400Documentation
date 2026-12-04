@@ -12,6 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from .config import MODE, credential, required
 
 ROLES = ("A1", "A2", "A3", "A4")
+PRIMARY_MODEL = "gpt-5-mini"
+REVIEW_MODEL = "gpt-5.1"
 RUNTIME = "Azure OpenAI Responses API (MAF)"
 SCOPE = "https://cognitiveservices.azure.com/.default"
 
@@ -35,15 +37,19 @@ class InvocationResult(BaseModel):
 
 
 def direct_settings():
-    endpoint, primary = required("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_DEPLOYMENT")
+    endpoint, = required("AZURE_OPENAI_ENDPOINT")
+    primary = os.getenv("AZURE_OPENAI_DEPLOYMENT") or PRIMARY_MODEL
+    review = os.getenv("AZURE_OPENAI_REVIEW_DEPLOYMENT") or REVIEW_MODEL
+    if (primary, review) != (PRIMARY_MODEL, REVIEW_MODEL):
+        raise ValueError("Restore the run's Azure model endpoint and deployments. "
+                         "Approved names are gpt-5-mini for A1–A3 and gpt-5.1 for A4.")
     url = urlsplit(endpoint.rstrip("/"))
     if (url.scheme != "https" or not url.hostname or
             not url.hostname.endswith((".openai.azure.com", ".services.ai.azure.com")) or
             url.netloc != url.hostname or url.query or url.fragment or
             url.path not in {"", "/openai/v1", "/openai/v1/responses"}):
         raise ValueError("AZURE_OPENAI_ENDPOINT must be an HTTPS Azure model resource or Responses API URL.")
-    return {"endpoint": f"https://{url.hostname}/openai/v1/", "primary": primary,
-            "review": os.getenv("AZURE_OPENAI_REVIEW_DEPLOYMENT") or primary}
+    return {"endpoint": f"https://{url.hostname}/openai/v1/", "primary": primary, "review": review}
 
 
 class DirectAgent:
@@ -53,7 +59,7 @@ class DirectAgent:
         settings = settings if settings is not None else direct_settings()
         self.role = role
         self.endpoint = settings["endpoint"]
-        self.model = settings["review" if role == "A4" else "primary"]
+        self.model = REVIEW_MODEL if role == "A4" else PRIMARY_MODEL
         self.resources = AsyncExitStack()
 
     async def __aenter__(self):
@@ -107,6 +113,8 @@ class DirectAgent:
                               or provider_error.request_id or "")
                 if re.fullmatch(r"[A-Za-z0-9_-]{12,80}", request_id):
                     detail += f"; request ID {request_id}"
+                if provider_error.status_code == 400 and provider_error.code == "context_length_exceeded":
+                    raise StructuredOutputError(f"{self.role} on deployment {self.model} exceeded Azure's request context ({detail}).") from exc
             else:
                 detail = type(provider_error or exc).__name__
             raise DirectModelError(f"{self.role} could not invoke deployment {self.model} ({detail}).") from exc
