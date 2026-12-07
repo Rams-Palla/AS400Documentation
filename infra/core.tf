@@ -175,8 +175,9 @@ resource "azurerm_cognitive_account_project" "main" {
 }
 
 resource "azurerm_cognitive_deployment" "primary" {
-  name                 = "gpt-5-mini"
-  cognitive_account_id = azurerm_cognitive_account.foundry.id
+  name                   = "gpt-5-mini"
+  cognitive_account_id   = azurerm_cognitive_account.foundry.id
+  version_upgrade_option = "NoAutoUpgrade"
   model {
     format  = "OpenAI"
     name    = "gpt-5-mini"
@@ -189,9 +190,10 @@ resource "azurerm_cognitive_deployment" "primary" {
 }
 
 resource "azurerm_cognitive_deployment" "review" {
-  count                = var.review_model_version == "" ? 0 : 1
-  name                 = "gpt-5.1"
-  cognitive_account_id = azurerm_cognitive_account.foundry.id
+  count                  = 1
+  name                   = "gpt-5.1"
+  cognitive_account_id   = azurerm_cognitive_account.foundry.id
+  version_upgrade_option = "NoAutoUpgrade"
   model {
     format  = "OpenAI"
     name    = "gpt-5.1"

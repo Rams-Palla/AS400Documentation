@@ -5,3 +5,11 @@ Map each claim to path, line range, evidence ID and hash.
 {{claims}}
 
 {{gaps}}
+
+## Content contract
+
+Claim and functional index; immutable member, line span, evidence ID and digest.
+
+## Illustrative sample
+
+Follow Unknown account handling to ACCTINQ.RPGLE and its cited lookup and error branch.

@@ -176,19 +176,48 @@ def execute(store, task, agent=None):
     elif phase in {"documentation", "evidence"}:
         if phase == "documentation":
             prior = get_input(store, run, "analysis")
-            result = run_agent("A3", discovery, [prior["A1"], prior["A2"]], feedback, cache, sources)
+            selected = run.get("documentation_rework")
+            result = run_agent("A3", discovery, [prior["A1"], prior["A2"]], feedback, cache, sources,
+                               section=selected["section"] if selected else None)
+            if selected:
+                preceding = read_json(store, selected["key"])
+                fresh_claims = result["claims"]
+                ids = {entry["id"]: f'R{run["revision"]}-{entry["id"]}' for entry in fresh_claims}
+                result["claims"] = [
+                    *(entry for entry in preceding["claims"] if entry["section"] != selected["section"]),
+                    *({**entry, "id": ids[entry["id"]]} for entry in fresh_claims),
+                ]
+                result["gaps"] = list(dict.fromkeys([*preceding["gaps"], *result["gaps"]]))
+                if selected["section"] == "dependencies":
+                    result["source_edges"] = [{**edge, "claim_id": ids[edge["claim_id"]]}
+                                              for edge in result.get("source_edges", [])]
+                elif "source_edges" in preceding:
+                    result["source_edges"] = preceding["source_edges"]
         else:
-            result = run_agent("A4", discovery, [get_input(store, run, "documentation")], feedback, cache, sources)
+            draft = get_input(store, run, "documentation")
+            selected = run.get("documentation_rework")
+            if selected and selected.get("review_key"):
+                target = selected["section"]
+                changed = [entry for entry in draft["claims"] if entry["section"] == target]
+                result = run_agent("A4", discovery, [{**draft, "claims": changed}], feedback, cache, sources)
+                kept = {entry["id"] for entry in draft["claims"] if entry["section"] != target}
+                preceding = read_json(store, selected["review_key"])
+                result["issues"] = [*(item for item in preceding["issues"] if item["claim_id"] in kept),
+                                    *result["issues"]]
+                result["gaps"] = list(dict.fromkeys([*preceding["gaps"], *result["gaps"]]))
+            else:
+                result = run_agent("A4", discovery, [draft], feedback, cache, sources)
         runtime = result["metrics"]
     elif phase == "assembly":
+        snapshot = sources or SourceEvidence(store.read(run["source"]["key"]), discovery)
         result = assemble(project, discovery, get_input(store, run, "documentation"),
-                          get_input(store, run, "evidence"), sources)
+                          get_input(store, run, "evidence"), sources, snapshot)
         if run_agent_runtime(run) == "direct":
             provenance = {**run["artifacts"]["analysis"]["runtime"],
                           "A3": run["artifacts"]["documentation"]["runtime"],
                           "A4": run["artifacts"]["evidence"]["runtime"]}
             result["quality"]["model_execution"] = {"runtime": "direct", "roles": provenance}
-        rendered = package(result)
+        rendered = package(result, snapshot)
         bundle = base + "/documentation.zip"
         store.put(bundle, rendered)
         quality = result["quality"]
@@ -266,7 +295,7 @@ def commit(store, task, output=None, error=None):
 
 
 def command(store, project_id, run_id, action, phase, feedback, actor, expected_revision, expected_phase, command_id,
-            routing="manual", review=None, feedback_ids=None):
+            routing="manual", review=None, feedback_ids=None, section=None):
     route = {}
     if feedback_ids:
         if action not in {"rerun", "request_changes"}:
@@ -343,6 +372,10 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
             run["approvals"][active] = {"key": draft["key"], "actor": actor, "time": timestamp()}
             run["phase"] += 1
             run["status"] = "awaiting_publication" if active == "assembly" else "queued"
+        elif action == "record_rejection":
+            if status != "awaiting_review" or not feedback.strip():
+                raise Conflict("Only a draft awaiting review can be rejected with feedback.")
+            run["status"] = "rejected"
         elif action == "publish":
             if status != "awaiting_publication":
                 raise Conflict("Publication requires the current draft's SME approval.")
@@ -364,6 +397,16 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
                 raise Conflict("Enter review feedback.")
             start = PHASES.index(target)
             affected = PHASES[start:]
+            if section:
+                from .agents import TITLES
+                previous = run["artifacts"].get("documentation")
+                if target != "documentation" or not previous or section not in TITLES or section in {"traceability", "quality"}:
+                    raise Conflict("Select an authored section and rerun from documentation after a draft exists.")
+                run["documentation_rework"] = {"section": section, "key": previous["key"],
+                                               "review_key": run["artifacts"].get("evidence", {}).get("key")}
+                route["section"] = section
+            elif "documentation" in affected:
+                run.pop("documentation_rework", None)
             for name in affected:
                 run["artifacts"].pop(name, None)
                 run["approvals"].pop(name, None)

@@ -5,3 +5,11 @@
 {{claims}}
 
 {{gaps}}
+
+## Content contract
+
+Screen and record flow; input, commands and next state.
+
+## Illustrative sample
+
+Enter submits the selection record. Successful lookup opens the detail record.

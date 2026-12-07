@@ -11,10 +11,18 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 $env:APP_MODE = 'local'
 $env:APP_DATA = '.runtime/headless'
-.\.venv\Scripts\python.exe -m app.cli run AS400_CLMAPP_Synthetic_Source.zip --name 'CLMAPP'
+.\.venv\Scripts\python.exe -m app.cli run sourcefiles.zip --name 'CLMAPP' --interactive --port 8004 --timeout 14400
 ```
 
+At the review prompt, open the draft at [http://127.0.0.1:8004/](http://127.0.0.1:8004/). Enter `approve` after reviewing the draft and `proceed` to publish it. The same URL serves the release while the command remains open. Other choices include `reject` with a reason, `revise rules` to rewrite and review only Business rules and processing logic, `rerun discovery` to rerun an earlier phase, and `leave` to save the checkpoint. Continue a saved run with `resume $project --interactive --port 8004 --timeout 14400`. An interrupted or timed-out wait retains its project and artifacts.
+
+The manual includes a feature index, linked functional units and rules, field-level DDS and SQL declarations, consolidated relationship views, and archived source excerpts at cited lines. The ZIP contains those excerpts, so distribute it with the same access controls as the export. Each Golden Template includes a content contract and an illustrative sample as input to A3.
+
+Open **Developer maintenance** on the generated home page for the searchable object and symbol reference, per-object change impact, signature and file contracts, and the IBM i operations guide. Object and source pages link both ways. The same maintenance data is available under `maintenance` in `documentation.json`.
+
 To use a local or mapped folder, pass its root in place of the ZIP. The CLI preserves relative member paths and the export manifest in the snapshot. It prints the project and run IDs as soon as the run is registered. Use the project ID with `status` in a second terminal while the run is processing. The original command writes its JSON report to standard output when it reaches a review gate, a terminal state, or its wait limit.
+
+Omit `--interactive` to keep the separate commands and machine-readable output.
 
 ```powershell
 $project = '<project-id-from-run>'
@@ -37,6 +45,7 @@ Provide feedback as a JSON file with a `draft_revision` and one or more items. I
 .\.venv\Scripts\python.exe -m app.cli attachment $project review-copy.pdf '<engineering-item-id>'
 .\.venv\Scripts\python.exe -m app.cli address $project '<engineering-item-id>' --change-ref '<commit, work item, or review record>'
 .\.venv\Scripts\python.exe -m app.cli rerun $project --phase discovery --item '<engineering-item-id>'
+.\.venv\Scripts\python.exe -m app.cli rerun $project --phase documentation --section database --comment 'Clarify the declared relationships.'
 ```
 
 Engineers can change the versioned [blueprints](blueprints), [IBM i parser](app/discovery.py), or [assembly engine](app/assembly.py), then record the change and regenerate. Open engineering items and fixes without a regenerated draft block approval. A manual rerun can also accept a comment via `--comment`. The run preserves earlier drafts for comparison.

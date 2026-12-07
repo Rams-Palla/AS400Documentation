@@ -60,7 +60,7 @@ variable "primary_model_capacity" {
 
 variable "review_model_version" {
   type    = string
-  default = ""
+  default = "2025-11-13"
 }
 
 variable "review_model_capacity" {

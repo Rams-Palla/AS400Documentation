@@ -341,6 +341,62 @@
         ]
       }
     },
+    "features": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "units", "rules"],
+        "properties": {
+          "id": {"type": "string"},
+          "name": {"type": "string"},
+          "units": {"type": "array", "items": {"type": "string"}},
+          "rules": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
+    "record_layouts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "path", "kind", "line", "fields", "keys", "references", "related_claims"],
+        "properties": {
+          "line": {"type": "integer", "minimum": 1},
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["name", "type", "size", "scale", "line"],
+              "properties": {
+                "name": {"type": "string"},
+                "type": {"type": ["string", "null"]},
+                "size": {"type": ["string", "null"]},
+                "scale": {"type": ["string", "null"]},
+                "line": {"type": "integer", "minimum": 1}
+              }
+            }
+          }
+        }
+      }
+    },
+    "relationship_views": {
+      "type": "object",
+      "required": ["architecture", "database", "batch"],
+      "additionalProperties": {
+        "type": "object",
+        "required": ["nodes", "connections"]
+      }
+    },
+    "maintenance": {
+      "type": "object",
+      "required": ["index", "interfaces", "operations", "members", "runbook"],
+      "properties": {
+        "index": {"type": "string"},
+        "interfaces": {"type": "string"},
+        "operations": {"type": "string"},
+        "members": {"type": "array", "items": {"type": "object"}},
+        "runbook": {"type": "array", "items": {"type": "object"}}
+      }
+    },
     "gaps": {
       "type": "array",
       "items": {
@@ -423,6 +479,8 @@
         "certainty": {
           "enum": ["observed", "inferred", "unresolved"]
         },
+        "feature": {"type": ["string", "null"]},
+        "heading": {"type": ["string", "null"]},
         "evidence": {
           "type": "array",
           "minItems": 1,

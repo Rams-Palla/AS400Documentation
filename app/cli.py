@@ -7,13 +7,15 @@ import os
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from threading import Thread
 from uuid import uuid4
 
 import httpx
 
 from .config import AGENT_RUNTIME, MODE
+from .agents import TITLES
 from .intake import snapshot
 from .review import read_packet
 from .store import Conflict, get_store
@@ -127,9 +129,13 @@ def decision(store, project, args, actor):
         if args.automatic and not (args.item or args.comment.strip()):
             raise Conflict("Provide a comment or feedback item for automatic rework.")
         payload.update(action="rerun", phase=args.phase, routing="feedback" if args.automatic else "manual",
-                       feedback_ids=args.item, feedback=args.comment)
+                       feedback_ids=args.item, feedback=args.comment, section=getattr(args, "section", None))
     else:
         payload.update(action=args.command, expected_revision=getattr(args, "revision", None) or revision)
+    return submit_decision(store, project, args.timeout, payload)
+
+
+def submit_decision(store, project, timeout, payload):
     if MODE == "local":
         command(store, **payload)
     else:
@@ -146,7 +152,92 @@ def decision(store, project, args, actor):
             time.sleep(1)
         else:
             raise Conflict("Decision submitted. Check status before sending it again.")
-    return wait_run(store, project["id"], args.timeout)
+    return wait_run(store, project["id"], timeout)
+
+
+@contextmanager
+def draft_preview(store, run, port):
+    from .viewer import documentation_server
+
+    with documentation_server(store.read(run["artifacts"]["assembly"]["bundle"]), port) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        print(f"Draft revision {run['revision']} at http://127.0.0.1:{server.server_port}/", flush=True)
+        try:
+            yield
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def interactive_run(store, project, args, actor):
+    while True:
+        run = current(project)
+        phase = PHASES[run["phase"]]
+        status = run["status"]
+        if status == "published":
+            show(project)
+            if args.port:
+                from .viewer import serve_bundle
+                serve_bundle(store.read(project["releases"][-1]["bundle"]), args.port)
+            return 0
+        if status in {"queued", "running", "dispatch_failed", "cancelled"}:
+            show(project)
+            return int(status == "dispatch_failed")
+        options = {
+            "awaiting_review": "approve / reject / revise SECTION / rerun PHASE / leave",
+            "awaiting_publication": "proceed / leave",
+            "failed": "retry / leave",
+            "rejected": "revise SECTION / rerun PHASE / leave",
+        }
+        if status not in options:
+            show(project)
+            return 1
+        preview = draft_preview(store, run, args.port) if args.port and status == "awaiting_review" and phase == "assembly" else nullcontext()
+        try:
+            with preview:
+                if status == "failed":
+                    print(f"as400: {run['error']['message']}", file=sys.stderr)
+                response = input(f"{phase} revision {run['revision']} [{options[status]}]: ").strip()
+                action, _, target = response.casefold().partition(" ")
+                target = target.strip()
+                if action == "leave":
+                    show(project)
+                    return int(status == "failed")
+                allowed = options[status].split(" / ")
+                if action not in {option.split()[0] for option in allowed}:
+                    print("Choose an action shown in the prompt.", file=sys.stderr)
+                    continue
+                if action == "revise" and (target not in TITLES or target in {"traceability", "quality"}):
+                    print("Choose an authored section: " + ", ".join(key for key in TITLES
+                                                                   if key not in {"traceability", "quality"}))
+                    continue
+                if action == "rerun" and target not in PHASES[:min(run["phase"] + 1, len(PHASES) - 1)]:
+                    print("Choose the current or an earlier phase.", file=sys.stderr)
+                    continue
+                feedback = input("Review feedback: ").strip() if action in {"reject", "revise", "rerun"} else ""
+                if action in {"reject", "revise", "rerun"} and not feedback:
+                    print("Enter a reason for the requested change.", file=sys.stderr)
+                    continue
+            if action == "reject":
+                # Preserve the reviewed draft so the next command can target a section.
+                payload = {"action": "record_rejection", "phase": None}
+            elif action == "revise":
+                payload = {"action": "rerun", "phase": "documentation", "section": target}
+            else:
+                payload = {"action": "publish" if action == "proceed" else action,
+                           "phase": target if action == "rerun" else None}
+            project = submit_decision(store, project, args.timeout, {
+                **payload, "project_id": project["id"], "run_id": run["id"], "actor": actor,
+                "feedback": feedback, "expected_revision": run["revision"], "expected_phase": phase,
+                "command_id": uuid4().hex,
+            })
+        except EOFError:
+            show(project)
+            return int(status == "failed")
+        except Conflict as exc:
+            print(f"as400: {exc}", file=sys.stderr)
+            project = store.get(project["id"])
 
 
 def bundle(project, args):
@@ -170,6 +261,8 @@ def parser():
     run.add_argument("--project")
     run.add_argument("--name", default="IBM i Documentation")
     run.add_argument("--timeout", type=int, default=900)
+    run.add_argument("--interactive", action="store_true", help="Review and publish in one session")
+    run.add_argument("--port", type=int, help="Serve the draft at review and the final release after publication")
     for name in ("list", "stage"):
         commands.add_parser(name)
     stage = commands.choices["stage"]
@@ -196,6 +289,11 @@ def parser():
             method.add_argument("--automatic", action="store_true")
             sub.add_argument("--comment", default="")
             sub.add_argument("--item", action="append", default=[])
+            sub.add_argument("--section", choices=[key for key in TITLES if key not in {"traceability", "quality"}],
+                             help="Regenerate one authored section with --phase documentation")
+        if name == "resume":
+            sub.add_argument("--interactive", action="store_true")
+            sub.add_argument("--port", type=int)
         if name in {"export", "serve"}:
             which = sub.add_mutually_exclusive_group()
             which.add_argument("--draft", type=int)
@@ -238,6 +336,8 @@ def main(argv=None):
                                "status": (current(p) or {}).get("status")} for p in store.list()], indent=2))
             return 0
         if args.command == "run":
+            if args.port and not args.interactive:
+                raise Conflict("--port requires --interactive.")
             project = start(store, args, actor)
         else:
             project = store.get(args.project)
@@ -257,6 +357,8 @@ def main(argv=None):
                 write_new(args.output, store.read(item["attachments"][args.index - 1]["key"]))
                 return 0
             if args.command == "resume":
+                if args.port and not args.interactive:
+                    raise Conflict("--port requires --interactive.")
                 run = current(project)
                 if not run:
                     raise Conflict("This project has no workflow run.")
@@ -265,6 +367,8 @@ def main(argv=None):
                 project = wait_run(store, args.project, args.timeout)
             elif args.command != "status":
                 project = decision(store, project, args, actor)
+        if getattr(args, "interactive", False):
+            return interactive_run(store, project, args, actor)
         show(project)
         return 1 if (current(project) or {}).get("status") in {"failed", "dispatch_failed"} else 0
     except (ValueError, OSError, KeyError, httpx.HTTPError, subprocess.SubprocessError, RuntimeError) as exc:

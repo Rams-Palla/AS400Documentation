@@ -27,8 +27,9 @@ def model_wire(monkeypatch, incomplete_responses):
     from httpx2 import AsyncClient, MockTransport, Response
 
     monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://example.services.ai.azure.com/openai/v1/responses")
-    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "primary")
-    monkeypatch.setenv("AZURE_OPENAI_REVIEW_DEPLOYMENT", "review")
+    monkeypatch.setenv("AZURE_OPENAI_DEPLOYMENT", "gpt-5-mini")
+    monkeypatch.setenv("AZURE_OPENAI_REVIEW_DEPLOYMENT", "gpt-5.1")
+    monkeypatch.delenv("AZURE_OPENAI_RESOURCE_ID", raising=False)
     monkeypatch.setenv("FOUNDRY_TPM_PER_LANE", "1000000000")
     monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
     for module in (agents, cli, rework, workflow):
@@ -38,7 +39,7 @@ def model_wire(monkeypatch, incomplete_responses):
 
     class Identity:
         def get_token(self, scope):
-            assert scope == "https://cognitiveservices.azure.com/.default"
+            assert scope == direct.SCOPE
             return AccessToken("fixture-access-token", int(time.time()) + 900)
 
         def close(self):
@@ -51,16 +52,18 @@ def model_wire(monkeypatch, incomplete_responses):
         assert request.headers["authorization"] == f"Bearer {expected}"
         payload = json.loads(request.content)
         assert payload["store"] is False
+        assert "max_output_tokens" not in payload
+        assert payload["truncation"] == "disabled"
         response_format = payload["text"]["format"]
         assert response_format["type"] == "json_schema"
         schema = response_format["schema"]["properties"]
         if "phase" in schema:
             output = {"phase": "discovery", "reason": "Verify the inventory."}
         elif "issues" in schema:
-            assert payload["model"] == "review"
+            assert payload["model"] == "gpt-5.1"
             output = {"issues": [], "gaps": []}
         else:
-            assert payload["model"] == "primary"
+            assert payload["model"] == "gpt-5-mini"
             assert payload["tools"][0]["name"] == "lookup_evidence"
             output = {"claims": [], "gaps": []}
             if "dependencies" in schema:
@@ -69,6 +72,20 @@ def model_wire(monkeypatch, incomplete_responses):
         messages = [part["text"] for message in payload["input"] if message.get("role") == "user"
                     for part in message["content"] if part.get("type") == "input_text"]
         context = json.loads(messages[0].split("\nReturn one concise")[0])
+        if context.get("scope") == "DEMO/INQUIRY.RPGLE" and "dependencies" in schema and "programs" in context["sections"]:
+            evidence, = context["evidence"]
+            for section, heading in (("programs", "Load account details"), ("rules", "Reject empty selection")):
+                output["claims"].append({"section": section, "text": "The inquiry returns when the account is blank.",
+                                         "feature": "Account inquiry", "heading": heading, "certainty": "observed",
+                                         "evidence": [evidence["id"]]})
+        if context.get("scope", "").startswith("Application-level documentation") and "claims" in schema:
+            assert "Content contract" in str(payload) and "Illustrative sample" in str(payload)
+            for entry in context["claims"]:
+                if entry.get("feature") == "Account inquiry":
+                    claim = {k: entry[k] for k in ("section", "text", "feature", "heading", "certainty", "evidence")}
+                    if context["feedback"]:
+                        claim["text"] = "A blank account selection ends the inquiry before processing."
+                    output["claims"].append(claim)
         tool_request = False
         if "dependencies" in schema and context["scope"] == "DEMO/NOHINT.MBR":
             evidence, = context["evidence"]
@@ -97,8 +114,6 @@ def model_wire(monkeypatch, incomplete_responses):
                     assert any("chosenPgm = 'MISSINGPGM';" in row.get("source", "") for row in context["evidence"])
         called.append(payload["model"])
         incomplete = incomplete_responses.get(len(called))
-        if incomplete:
-            assert payload["max_output_tokens"] == incomplete
         result = {
             "id": f"resp_{len(called)}", "object": "response", "created_at": 1775000001,
             "model": payload["model"], "status": "completed",
@@ -110,7 +125,8 @@ def model_wire(monkeypatch, incomplete_responses):
         if incomplete:
             result["status"] = "incomplete"
             result["incomplete_details"] = {"reason": "max_output_tokens"}
-            result["output"][0]["content"][0]["text"] = '{"claims": [{"text": "partial source content'
+            if incomplete == "invalid":
+                result["output"][0]["content"][0]["text"] = '{"claims": [{"text": "partial source content'
         if tool_request:
             result["output"] = [{"type": "function_call", "id": "fc_read", "call_id": "call_read",
                                  "name": "read_source", "arguments": '{"member":"TARGET","line":1}',
@@ -123,47 +139,86 @@ def model_wire(monkeypatch, incomplete_responses):
     return called
 
 
+def test_rejects_a_different_review_deployment(model_wire, monkeypatch, capsys):
+    monkeypatch.setenv("AZURE_OPENAI_REVIEW_DEPLOYMENT", "gpt-5-mini")
+    assert cli.main(["check-model"]) == 1
+    assert model_wire == []
+    assert "Approved names are gpt-5-mini for A1–A3 and gpt-5.1 for A4." in capsys.readouterr().err
+
+
+def test_interactive_review_revises_only_selected_section_and_publishes(model_wire, monkeypatch, tmp_path, capsys):
+    store = LocalStore(tmp_path / "store")
+    monkeypatch.setattr(cli, "get_store", lambda: store)
+    choices = iter(["reject", "Clarify the rule outcome.", "revise rules", "Clarify the rule outcome.",
+                    "approve", "proceed"])
+    monkeypatch.setattr("builtins.input", lambda _: next(choices))
+    source = tmp_path / "input.zip"
+    with ZipFile(source, "w") as archive:
+        archive.writestr("DEMO/INQUIRY.RPGLE", "**free\nif account = *blanks;\n  return;\nendif;\n")
+    assert cli.main(["run", str(source), "--interactive"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert (result["status"], result["revision"]) == ("published", 2)
+    assert {"record_rejection", "rerun", "approve", "publish"} <= {entry["action"] for entry in result["history"]}
+    original_run = workflow.current(store.get(result["project"]))
+    drafts = [row for row in original_run["versions"] if row["phase"] == "assembly"]
+    before, after = [json.loads(ZipFile(io.BytesIO(store.read(row["bundle"]))).read("documentation.json")) for row in drafts]
+    first = {section["id"]: section["claims"] for section in before["sections"]}
+    second = {section["id"]: section["claims"] for section in after["sections"]}
+    assert first["programs"] == second["programs"]
+    assert first["rules"] != second["rules"]
+    with ZipFile(io.BytesIO(store.read(result["releases"][0]["bundle"]))) as archive:
+        html = archive.read("index.html").decode()
+        feature, = after["features"]
+        assert f'#programs-{feature["id"]}' in html and f'#rules-{feature["id"]}' in html
+        assert "Reject empty selection" in html and "A blank account selection" in html
+        sources = [name for name in archive.namelist() if name.startswith("source/")]
+        assert len(sources) == 1 and b'id="L3"' in archive.read(sources[0])
+        assert after["quality"]["validated_links"] > 0
+
+
 @pytest.mark.parametrize("use_key", [False, True])
 def test_check_model_calls_all_roles_without_creating_project(model_wire, monkeypatch, capsys, use_key):
     if use_key:
         monkeypatch.setenv("AZURE_OPENAI_API_KEY", "fixture-resource-key")
-        monkeypatch.setattr(direct, "credential", lambda: pytest.fail("A local API key does not require Entra sign-in."))
+        monkeypatch.setattr(direct, "credential", lambda: pytest.fail("API-key inference must work without Azure CLI sign-in."))
     monkeypatch.setattr(cli, "get_store", lambda: pytest.fail("The live check must not access the project store."))
     assert cli.main(["check-model"]) == 0
     check = json.loads(capsys.readouterr().out)
     assert [row["role"] for row in check["roles"]] == ["A1", "A2", "A3", "A4"]
-    assert model_wire == ["primary", "primary", "primary", "review"]
+    assert model_wire == ["gpt-5-mini", "gpt-5-mini", "gpt-5-mini", "gpt-5.1"]
     assert all(row["input_tokens"] == 32 and row["output_tokens"] == 19 for row in check["roles"])
 
 
-@pytest.mark.parametrize("second_incomplete", [False, True])
+@pytest.mark.parametrize("second_incomplete", [None, "invalid", "valid"])
 def test_check_model_handles_truncated_structured_output(model_wire, incomplete_responses, capsys, second_incomplete):
-    incomplete_responses[1] = 3000
+    incomplete_responses[1] = second_incomplete or "valid"
     if second_incomplete:
-        incomplete_responses[2] = 6000
-    assert cli.main(["check-model"]) == int(second_incomplete)
+        incomplete_responses[2] = second_incomplete
+    assert cli.main(["check-model"]) == int(bool(second_incomplete))
     output = capsys.readouterr()
     assert len(model_wire) == (2 if second_incomplete else 5)
     if second_incomplete:
-        assert "Structured output failed validation after one retry (json_invalid)" in output.err
+        assert ("Structured output failed validation after one retry (json_invalid)" if second_incomplete == "invalid"
+                else "Azure reached its response token limit after one retry") in output.err
         assert "partial source content" not in output.err
     else:
         assert len(json.loads(output.out)["roles"]) == 4
 
 
-def test_a2_splits_invalid_source_response_after_model_retry(model_wire, incomplete_responses):
-    incomplete_responses.update({1: 3000, 2: 6000})
+@pytest.mark.parametrize("role", ["A1", "A2"])
+def test_analysis_splits_invalid_source_response_after_model_retry(model_wire, incomplete_responses, role):
+    incomplete_responses.update({1: "invalid", 2: "invalid"})
     buffer = io.BytesIO()
     with ZipFile(buffer, "w") as archive:
         archive.writestr("DEMO/SPLIT.RPGLE", "**free\n" + "field = 1;\n" * 16)
     data = buffer.getvalue()
     discovery = discover(data)
     sources = SourceEvidence(data, discovery)
-    sections = agents.blueprint("A2")[0]["sections"]
-    contexts = agents.source_contexts(discovery, sources, "", sections, "A2")
-    output, metrics, _ = asyncio.run(agents.remote_analysis("A2", contexts, sources=sources))
+    sections = agents.blueprint(role)[0]["sections"]
+    contexts = agents.source_contexts(discovery, sources, "", sections, role)
+    output, metrics, _ = asyncio.run(agents.remote_analysis(role, contexts, sources=sources))
     assert len(output) == 2 and metrics["split_batches"] == 1 and metrics["requests"] == 2
-    assert model_wire == ["primary"] * 4
+    assert model_wire == ["gpt-5-mini"] * 4
 
 
 def test_direct_model_source_zip_to_published_release(model_wire, tmp_path, monkeypatch, capsys):
