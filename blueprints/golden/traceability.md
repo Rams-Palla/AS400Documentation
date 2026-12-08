@@ -13,3 +13,7 @@ Claim and functional index; immutable member, line span, evidence ID and digest.
 ## Illustrative sample
 
 Follow Unknown account handling to ACCTINQ.RPGLE and its cited lookup and error branch.
+
+## Section acceptance
+
+Maintain forward/back links, exact source lines, snapshot and member hashes, independent verdicts and separate SME status.

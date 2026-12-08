@@ -13,3 +13,7 @@ Export identity; source library and type; searchable member references.
 ## Illustrative sample
 
 ACCTINQ is an RPGLE member in QRPGLSRC. Follow its member entry to the implementation.
+
+## Section acceptance
+
+Distinguish exported members, duplicate content, excluded items and compiled objects. Populate ownership and compiled metadata only when explicitly recorded.

@@ -72,6 +72,9 @@ def model_wire(monkeypatch, incomplete_responses):
         messages = [part["text"] for message in payload["input"] if message.get("role") == "user"
                     for part in message["content"] if part.get("type") == "input_text"]
         context = json.loads(messages[0].split("\nReturn one concise")[0])
+        if "verdicts" in schema:
+            output["verdicts"] = [{"claim_id": claim["id"], "status": "supported", "reason": "Fixture evidence."}
+                                  for claim in context["claims"]]
         if context.get("scope") == "DEMO/INQUIRY.RPGLE" and "dependencies" in schema and "programs" in context["sections"]:
             evidence, = context["evidence"]
             for section, heading in (("programs", "Load account details"), ("rules", "Reject empty selection")):

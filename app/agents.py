@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .config import AGENT_RUNTIME, ROOT
 from .direct import ROLES, RUNTIME as DIRECT_RUNTIME, DirectAgent, DirectModelError, StructuredOutputError, direct_settings
 from .discovery import DDS, analysis_groups
+from .manual import redact_record, verdicts_for
 from .store import digest, encode
 from .telemetry import record
 
@@ -40,10 +41,32 @@ class AnalysisOutput(Contract):
 Certainty = Literal["observed", "inferred", "unresolved"]
 
 
+class DecisionBranch(Contract):
+    condition: str
+    action: str
+    outcome: str | None = None
+
+
+class ManualDetail(Contract):
+    kind: Literal["business policy", "technical processing", "control logic", "interface", "data lineage"]
+    subfunction: str | None = None
+    purpose: str | None = None
+    trigger: str | None = None
+    preconditions: list[str] = Field(default_factory=list)
+    inputs: list[str] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list)
+    branches: list[DecisionBranch] = Field(default_factory=list)
+    outputs: list[str] = Field(default_factory=list)
+    exceptions: list[str] = Field(default_factory=list)
+    affected_data: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+
 class SourceClaim(Claim):
     certainty: Certainty
     feature: str | None = None
     heading: str | None = None
+    detail: ManualDetail | None = None
 
 
 class SourceAuthorOutput(Contract):
@@ -71,9 +94,16 @@ class ReviewIssue(Contract):
     reason: str
 
 
+class ReviewVerdict(Contract):
+    claim_id: str
+    status: Literal["supported", "qualified", "unsupported", "contradictory"]
+    reason: str
+
+
 class ReviewOutput(Contract):
     issues: list[ReviewIssue]
     gaps: list[str]
+    verdicts: list[ReviewVerdict] = Field(default_factory=list)
 
 
 class AgentContext(Contract):
@@ -85,6 +115,7 @@ class AgentContext(Contract):
     gaps: list[str] = Field(default_factory=list)
     static_hints: list[dict] = Field(default_factory=list)
     related_members: list[str] = Field(default_factory=list)
+    capabilities: list[str] = Field(default_factory=list)
 
 
 @lru_cache
@@ -196,7 +227,7 @@ def local_author(discovery, analyses, feedback, *, include_static=True):
             key = (entry["section"], entry["text"], tuple(entry["evidence"]))
             if key not in seen:
                 seen.add(key)
-                claims.append({k: entry[k] for k in ("section", "text", "evidence", "certainty", "feature", "heading")
+                claims.append({k: entry[k] for k in ("section", "text", "evidence", "certainty", "feature", "heading", "detail")
                                if k in entry})
     facts = {fact["path"]: fact for fact in discovery["facts"] if fact["category"] == "inventory"}
     for item in discovery["inventory"]:
@@ -264,6 +295,9 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None):
             if sources is None:
                 for name in ("static_hints", "related_members"):
                     payload.pop(name)
+            for name in ("claims", "static_hints", "gaps", "feedback"):
+                if name in payload:
+                    payload[name] = redact_record(payload[name])
             payload_bytes = encode(payload)
             if cache:
                 store, folder = cache
@@ -312,6 +346,9 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None):
                 raise DirectModelError(f"Batch {batch_number}: {exc}") from exc
             remaining = request_started + 60 * (result.input_tokens + result.output_tokens) / rate
             value = schema.model_validate(result.data).model_dump()
+            for name in ("claims", "gaps", "issues", "verdicts"):
+                if name in value:
+                    value[name] = redact_record(value[name])
             if agent_id != "A4":
                 current = {item["id"] for item in context.evidence} | set(result.source_reads)
                 accepted = [entry for entry in value["claims"] if entry["section"] in context.sections
@@ -333,6 +370,7 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None):
             elif sources is not None:
                 claim_ids = {claim["id"] for claim in context.claims}
                 value["issues"] = [issue for issue in value["issues"] if issue["claim_id"] in claim_ids]
+                value["verdicts"] = [row for row in value["verdicts"] if row["claim_id"] in claim_ids]
             if cache:
                 store.put(key, encode(value))
             outputs.append(value)
@@ -390,11 +428,13 @@ def documentation_batches(snapshot, sections, budget=13000):
     for claim in snapshot.claims:
         by_section[claim["section"]].append(claim)
     evidence = {row["id"]: row for row in snapshot.evidence}
+    capabilities = list(dict.fromkeys(claim["feature"] for section in ("programs", "rules")
+                                      for claim in by_section[section] if claim.get("feature")))[:35]
     overview_sections = ("programs", "inventory", "rules", "database", "batch", "interfaces", "screens", "risks")
     architecture_sections = ("programs", "structures", "database", "dependencies", "batch", "interfaces", "screens")
     supporting = {
-        "overview": [claim for section in overview_sections for claim in by_section[section][:1]],
-        "architecture": [claim for section in architecture_sections for claim in by_section[section][:1]],
+        "overview": [claim for section in overview_sections for claim in by_section[section][:4]],
+        "architecture": [claim for section in architecture_sections for claim in by_section[section][:4]],
     }
     for section in sections:
         claims = [*by_section[section], *supporting.get(section, [])]
@@ -406,6 +446,7 @@ def documentation_batches(snapshot, sections, budget=13000):
             references = {entry["id"]: entry for row in group for entry in row["evidence"]}
             yield AgentContext(evidence=list(references.values()), claims=[row["claim"] for row in group],
                                feedback=snapshot.feedback, sections=[section], gaps=snapshot.gaps[:5],
+                               capabilities=capabilities if section in {"overview", "architecture", "programs", "rules"} else [],
                                scope=f"Application-level documentation for {TITLES[section]}. "
                                      "Write cohesive technical paragraphs. Group related findings by purpose.")
 
@@ -538,10 +579,11 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
                        if entry["section"] in sections}
             result["claims"].extend(entry for entry in fallback["claims"]
                                     if entry["section"] in sections
-                                    and (sources is None or entry["section"] not in {"programs", "rules"})
+                                    and (sources is None or entry["section"] not in {"inventory", "programs", "rules"})
                                     and any((entry["section"], evidence) not in covered for evidence in entry["evidence"]))
             result["gaps"].extend(fallback["gaps"])
         if agent_id == "A4":
+            result["verdicts"] = [verdict for output in outputs for verdict in output["verdicts"]]
             baseline = local_review(discovery, prior[0], sources)
             result["issues"].extend(baseline["issues"])
             result["gaps"].extend(baseline["gaps"])
@@ -596,3 +638,54 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
     record("agent.output_tokens", totals["output_tokens"], {"agent": agent_id}, kind="counter")
     record("agent.estimated_cost", totals["estimated_cost"], {"agent": agent_id}, unit="USD", kind="counter")
     return result
+
+
+def repair_qualified_claims(discovery, draft, review, cache, sources):
+    """Give one bounded pass to material qualified observations, then independently review revisions."""
+    verdicts = verdicts_for(review)
+    blocked = {issue["claim_id"] for issue in review["issues"] if issue["severity"].casefold() == "blocking"}
+    by_section = defaultdict(list)
+    for claim in draft["claims"]:
+        verdict = verdicts.get(claim["id"])
+        if (verdict and verdict["status"] == "qualified" and claim.get("certainty") == "observed"
+                and claim["id"] not in blocked and claim["section"] in {
+                    "overview", "architecture", "programs", "rules", "batch", "interfaces", "security"}):
+            by_section[claim["section"]].append((claim, verdict["reason"]))
+    items = [item for group in by_section.values() for item in group[:2]]
+    contexts, originals = [], []
+    for claim, reason in items:
+        evidence = [ref for key in claim["evidence"] if (ref := sources.resolve(key))]
+        if not evidence:
+            continue
+        originals.append(claim)
+        contexts.append(AgentContext(evidence=evidence, claims=[claim], feedback=reason,
+                                     sections=[claim["section"]], scope="Revise one qualified claim"))
+    if not contexts:
+        return review
+    try:
+        responses, rewrite_metrics, _ = asyncio.run(remote_analysis("A3", contexts, cache, sources))
+    except DirectModelError:
+        return {**review, "repair_metrics": {"attempted": len(contexts), "accepted": 0, "status": "rewrite failed"}}
+    revisions = {}
+    for previous, response in zip(originals, responses, strict=True):
+        candidates = response["claims"]
+        if len(candidates) == 1 and candidates[0]["text"].strip() != previous["text"].strip():
+            candidate = candidates[0]
+            revisions[previous["id"]] = {**candidate, "id": previous["id"]}
+    if not revisions:
+        return {**review, "repair_metrics": {"attempted": len(contexts), "accepted": 0, "A3": rewrite_metrics}}
+    try:
+        followup = run_agent("A4", discovery, [{"claims": list(revisions.values())}], "", cache, sources)
+    except DirectModelError:
+        return {**review, "repair_metrics": {"attempted": len(contexts), "accepted": 0,
+                                              "status": "re-review failed", "A3": rewrite_metrics}}
+    followup_verdicts = verdicts_for(followup)
+    followup_blocked = {issue["claim_id"] for issue in followup["issues"] if issue["severity"].casefold() == "blocking"}
+    accepted = {ident: claim for ident, claim in revisions.items() if ident not in followup_blocked
+                and (verdict := followup_verdicts.get(ident)) and
+                (verdict["status"] == "supported" or verdict["status"] == "qualified" and claim["certainty"] != "observed")}
+    return {**review, "repaired_claims": accepted,
+            "verdicts": [row for row in review.get("verdicts", []) if row["claim_id"] not in accepted]
+                        + [followup_verdicts[ident] for ident in accepted],
+            "repair_metrics": {"attempted": len(contexts), "accepted": len(accepted),
+                               "A3": rewrite_metrics, "A4": followup["metrics"]}}

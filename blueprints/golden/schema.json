@@ -386,6 +386,12 @@
         "required": ["nodes", "connections"]
       }
     },
+    "provenance": {"type": "object"},
+    "rules": {"type": "object"},
+    "risk_register": {"type": "array", "items": {"type": "object"}},
+    "data_access": {"type": "array", "items": {"type": "object"}},
+    "field_usage": {"type": "array", "items": {"type": "object"}},
+    "screen_formats": {"type": "array", "items": {"type": "object"}},
     "maintenance": {
       "type": "object",
       "required": ["index", "interfaces", "operations", "members", "runbook"],
@@ -481,6 +487,11 @@
         },
         "feature": {"type": ["string", "null"]},
         "heading": {"type": ["string", "null"]},
+        "stable_id": {"type": "string"},
+        "rule_id": {"type": "string"},
+        "detail": {"type": ["object", "null"]},
+        "semantic_review": {"enum": ["supported", "qualified", "not validated"]},
+        "review_reason": {"type": ["string", "null"]},
         "evidence": {
           "type": "array",
           "minItems": 1,

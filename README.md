@@ -20,6 +20,8 @@ The manual includes a feature index, linked functional units and rules, field-le
 
 Open **Developer maintenance** on the generated home page for the searchable object and symbol reference, per-object change impact, signature and file contracts, and the IBM i operations guide. Object and source pages link both ways. The same maintenance data is available under `maintenance` in `documentation.json`.
 
+Use the **Coverage and quality report** to distinguish verified source citations, model review, and SME acceptance. It reports unavailable reference-based measures as `NOT VALIDATED`. The bundle manifest lists sizes and hashes for the generated assets. Source excerpts redact recognized credentials and SQL seed payloads while keeping original line coordinates and snapshot hashes. Keep the original export in controlled storage.
+
 To use a local or mapped folder, pass its root in place of the ZIP. The CLI preserves relative member paths and the export manifest in the snapshot. It prints the project and run IDs as soon as the run is registered. Use the project ID with `status` in a second terminal while the run is processing. The original command writes its JSON report to standard output when it reaches a review gate, a terminal state, or its wait limit.
 
 Omit `--interactive` to keep the separate commands and machine-readable output.
@@ -38,6 +40,8 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000). The viewer serves one selec
 ## Structured review and refinement
 
 Provide feedback as a JSON file with a `draft_revision` and one or more items. Identify the section, give a comment, and choose `agent` or `engineering`. You can include a claim ID, source path and line, HTML fragment, and attachments relative to the feedback file. Use a required restart phase on engineering items. The CLI returns an ID for each item. [Example packet](samples/clmapp-review.json)
+
+Feedback also accepts a stable `rule_id` in the Rules section and a `severity` of `note`, `minor`, `major`, or `critical`. For critical agent feedback, rerun with the finding ID and use `address` on the revised draft before approval. The project history retains the finding and disposition.
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.cli feedback $project review.json

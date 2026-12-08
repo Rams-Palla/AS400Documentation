@@ -111,10 +111,13 @@ def test_retry_cap_and_explicit_retry(tmp_path):
     for i in range(1, 4):
         task = start_step(store, project_id, run_id)
         assert task["attempt"] == i
+        assert current(store.get(project_id))["error"] is None
         status = commit(store, task, error={"type": "TestFailure", "message": "Synthetic transient failure."})
         assert status == ("queued" if i < 3 else "failed")
     revised = command(store, project_id, run_id, "retry", None, "", "local-test", 1, "ingestion", "retried")
-    assert current(revised)["revision"] == 2 and current(revised)["attempt"] == 0
+    run = current(revised)
+    assert run["revision"] == 2 and run["attempt"] == 0 and run["error"] is None
+    assert sum(event["action"] == "phase_failed" for event in run["history"]) == 3
 
 
 def test_feedback_phase_eligibility_and_priority():

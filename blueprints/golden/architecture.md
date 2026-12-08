@@ -13,3 +13,7 @@ Components; direction of interactions; runtime boundaries.
 ## Illustrative sample
 
 The inquiry program reads the account file and writes the detail record to the display.
+
+## Section acceptance
+
+Cover capability, program and service, data and integration, and operational views. Label inferred or external relationships and unknown production topology.

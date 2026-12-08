@@ -13,3 +13,7 @@ Screen and record flow; input, commands and next state.
 ## Illustrative sample
 
 Enter submits the selection record. Successful lookup opens the detail record.
+
+## Section acceptance
+
+Explain declared 5250 formats, fields, usage, keys, indicators and program navigation. Report missing display or caller evidence.

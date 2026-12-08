@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from .agents import run_agent
+from .agents import repair_qualified_claims, run_agent
 from .assembly import assemble, package
 from .config import AGENT_RUNTIME, MODE
 from .direct import DirectModelError, direct_settings
@@ -112,6 +112,7 @@ def start_step(store, project_id, run_id):
         if AGENT_RUNTIME == "direct" and "direct_model" not in run:
             run["direct_model"] = direct_settings()
         run["status"] = "running"
+        run["error"] = None
         run["attempt"] += 1
         event(run, "phase_started", phase=PHASES[run["phase"]], attempt=run["attempt"],
               revision=run["revision"])
@@ -204,14 +205,23 @@ def execute(store, task, agent=None):
                 preceding = read_json(store, selected["review_key"])
                 result["issues"] = [*(item for item in preceding["issues"] if item["claim_id"] in kept),
                                     *result["issues"]]
+                result["verdicts"] = [*(item for item in preceding.get("verdicts", []) if item["claim_id"] in kept),
+                                      *result.get("verdicts", [])]
                 result["gaps"] = list(dict.fromkeys([*preceding["gaps"], *result["gaps"]]))
             else:
                 result = run_agent("A4", discovery, [draft], feedback, cache, sources)
+                if sources is not None and run_agent_runtime(run) == "direct":
+                    result = repair_qualified_claims(discovery, draft, result, cache, sources)
         runtime = result["metrics"]
     elif phase == "assembly":
         snapshot = sources or SourceEvidence(store.read(run["source"]["key"]), discovery)
+        analysis = get_input(store, run, "analysis")
+        provenance = {"run_id": run["id"], "revision": run["revision"], "source_name": run["source"]["name"],
+                      "snapshot_files": run["source"]["files"], "runtime": run_agent_runtime(run),
+                      "source_uploaded": run["source"]["uploaded"], "sme_status": "pending"}
         result = assemble(project, discovery, get_input(store, run, "documentation"),
-                          get_input(store, run, "evidence"), sources, snapshot)
+                          get_input(store, run, "evidence"), sources, snapshot,
+                          provenance=provenance, analysis=analysis)
         if run_agent_runtime(run) == "direct":
             provenance = {**run["artifacts"]["analysis"]["runtime"],
                           "A3": run["artifacts"]["documentation"]["runtime"],
@@ -353,11 +363,17 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
         elif action == "address_feedback":
             if not isinstance(review, dict) or not review.get("id") or not review.get("change_ref"):
                 raise Conflict("An engineering item ID and change reference are required.")
-            _, item = feedback_item(run, review["id"])
-            if status != "awaiting_review" or item["lane"] != "engineering" or item.get("addressed"):
-                raise Conflict("Only open engineering feedback on a draft awaiting review can be addressed.")
+            packet, item = feedback_item(run, review["id"])
+            critical_agent = item["lane"] == "agent" and item.get("severity") == "critical"
+            if status != "awaiting_review" or not (item["lane"] == "engineering" or critical_agent) or item.get("addressed"):
+                raise Conflict("Only open engineering or critical agent feedback on a draft awaiting review can be addressed.")
+            if critical_agent and not any(item["id"] in row.get("feedback_ids", [])
+                                          and packet["draft_revision"] < row["revision"] <= run["revision"]
+                                          for row in run["history"]):
+                raise Conflict("Re-execute the critical agent finding before recording its disposition.")
             item["addressed"] = {"revision": run["revision"], "actor": actor,
                                  "change_ref": review["change_ref"], "time": timestamp()}
+            item["disposition"] = "addressed"
         elif action == "cancel":
             if status in {"published", "cancelled"}:
                 raise Conflict("Run is already closed.")
@@ -386,6 +402,7 @@ def command(store, project_id, run_id, action, phase, feedback, actor, expected_
             run["revision"] += 1
             run["attempt"] = 0
             run["finished"] = None
+            run["error"] = None
             run["status"] = "queued"
         elif action in {"rerun", "reject", "request_changes", "restart"}:
             if status == "running" and action != "restart" or status == "dispatch_failed":

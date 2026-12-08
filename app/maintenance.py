@@ -9,6 +9,7 @@ RPG = {"RPG", "RPGLE", "SQLRPGLE", "Copybook"}
 OPERATIONS = {
     "Build and deployment": r"^\s*(?:CRT(?:BNDRPG|RPGMOD|PGM|SRVPGM|BNDCBL|CBLMOD|BNDCL|CLMOD|CLPGM|PF|LF|DSPF)|RUNSQLSTM)\b",
     "Library lists and overrides": r"^\s*(?:CHGCURLIB|ADDLIBLE|RMVLIBLE|CHGLIBL|OVRDBF|DLTOVR)\b",
+    "Configuration and authorities": r"^\s*(?:CTL-OPT|CHGOBJAUT|GRTOBJAUT|RVKOBJAUT|CRTDTAARA|CHGDTAARA|ADDENVVAR|CHGENVVAR|CRTMSGF|CRTJOBD)\b",
     "Job submission and scheduling": r"^\s*(?:SBMJOB|ADDJOBSCDE|CHGJOBSCDE|CHGJOB)\b",
     "Messages and error handling": r"^\s*(?:MONMSG|SNDPGMMSG|RCVMSG|SNDMSG|DSPJOBLOG|ON-ERROR|ON-EXCP)\b",
     "Commit and recovery": r"^\s*(?:(?:EXEC\s+SQL\s+)?(?:COMMIT|ROLLBACK)|STRCMTCTL|ENDCMTCTL)\b",
@@ -16,6 +17,7 @@ OPERATIONS = {
 OPERATIONS = {name: re.compile(pattern, re.I) for name, pattern in OPERATIONS.items()}
 RPG_DECL = re.compile(rf"^\s*DCL-(PROC|PR|PI|DS|F|S|C)\s+(\*N|{NAME})(.*)$", re.I)
 RPG_PARAMETER = re.compile(rf"^\s*({NAME})\s+(\w+(?:\([^;]*?\))?)(.*)$", re.I)
+RPG_RETURN = re.compile(r"^\s*((?:CHAR|VARCHAR|UCS2|PACKED|ZONED|INT|UNS|FLOAT|IND|DATE|TIME|TIMESTAMP|POINTER|LIKE|LIKEDS)(?:\([^)]*\))?)(?:\s|;|$)", re.I)
 CL_PARAMETER = re.compile(r"\bVAR\(\s*(&[\w@$#]+)\s*\)", re.I)
 COBOL_FIELD = re.compile(rf"^\s*(?:0[1-9]|[1-4]\d|66|77|88)\s+({NAME})\b", re.I)
 COBOL_ENTRY = re.compile(rf"^\s*PROGRAM-ID\.\s*({NAME})\b", re.I)
@@ -68,8 +70,10 @@ def member_declarations(member, lines, layouts):
                 symbols.append(symbol(display, kinds[declaration], number))
                 active = None
                 if declaration in {"PI", "PR"}:
+                    returned = RPG_RETURN.match(details)
                     active = {"symbol": symbols[-1]["id"], "name": display.upper(), "kind": kinds[declaration],
-                              "line": number, "returns": details.strip().rstrip(";") or None, "parameters": []}
+                              "line": number, "returns": returned[1] if returned else None,
+                              "attributes": details.strip().rstrip(";") or None, "parameters": []}
                     contracts.append(active)
                     if re.search(r"\bEND-(?:PR|PI)\b", details, re.I):
                         active = None
@@ -185,3 +189,39 @@ def build_reference(doc, snapshot):
         member["jobs"] = sorted({affected for affected in member["impact"]
                                  if any(claim["section"] == "batch" for claim in by_path[affected])})
     return members, runbook, anchors
+
+
+CL_CALL = re.compile(r"^\s*CALL\s+PGM\(\s*[\w@$#/.]+\s*\)(?:\s+PARM\((.*)\))?\s*$", re.I)
+CL_ARGUMENT = re.compile(r"'(?:[^']|'')*'|&[\w@$#]+|[-+]?\d+(?:\.\d+)?")
+
+
+def compare_signatures(members, snapshot):
+    """Compare only simple CL calls with one fully extracted entry contract."""
+    findings = []
+    if not snapshot:
+        return findings
+    for path, member in members.items():
+        if member["kind"] != "CL" or path not in snapshot.paths:
+            continue
+        lines = snapshot.lines(path)
+        for edge in member["outgoing"]:
+            target = members.get(edge["to"])
+            if not target or edge["type"] not in {"program call", "program invocation"}:
+                continue
+            contracts = [contract for contract in target["contracts"] if contract["kind"] in {
+                "CL program entry", "Procedure interface", "COBOL program entry"}]
+            if len(contracts) != 1:
+                continue
+            number = edge["line"]
+            if not 1 <= number <= len(lines) or not (call := CL_CALL.fullmatch(lines[number - 1])):
+                continue
+            params = call[1] or ""
+            if CL_ARGUMENT.sub("", params).strip():
+                continue
+            expected = len(contracts[0]["parameters"])
+            supplied = len(CL_ARGUMENT.findall(params))
+            if expected != supplied:
+                findings.append({"caller": path, "line": number, "callee": edge["to"],
+                                 "declaration_line": contracts[0]["line"], "supplied": supplied,
+                                 "declared": expected, "status": "review required"})
+    return findings

@@ -4,6 +4,7 @@ from collections import defaultdict
 from functools import lru_cache
 
 from .discovery import DDS, PROGRAMS, decode, manifest, unpack
+from .manual import redact_lines
 from .store import digest
 
 SOURCE_KINDS = PROGRAMS | DDS | {"Db2 SQL", "Copybook", "Binder", "Operational notes",
@@ -43,12 +44,19 @@ class SourceEvidence:
 
     def _spans(self, path):
         lines = self.lines(path)
+        redacted = tuple(redact_lines(lines))
         records = []
         source_id = digest(path.encode())[:32]
 
         def put(first, last, code, column=None):
+            if column is None:
+                text = "\n".join(redacted[first - 1:last])
+            elif redacted[first - 1] != lines[first - 1]:
+                text = redacted[first - 1] if column == 1 else "[data or secret redacted]"
+            else:
+                text = code
             record = {"id": f"S{source_id}-{len(records) + 1}", "category": "original source",
-                      "path": path, "start": first, "end": last, "source": code,
+                      "path": path, "start": first, "end": last, "source": text,
                       "sha256": self.paths[path]["sha256"]}
             if column is not None:
                 record.update(column=column, end_column=column + len(code) - 1)

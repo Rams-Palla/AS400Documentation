@@ -13,3 +13,7 @@ Coverage and validation; review outcomes and outstanding gaps.
 ## Illustrative sample
 
 The membership and line anchors resolve. An SME must confirm the runtime binding.
+
+## Section acceptance
+
+Define numerators, denominators and validation scope. Report unavailable independent reference measurements as NOT VALIDATED.

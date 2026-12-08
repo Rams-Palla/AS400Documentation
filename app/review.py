@@ -1,5 +1,6 @@
 """Version-specific SME feedback and engineering disposition."""
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -19,6 +20,8 @@ class FeedbackItem(BaseModel):
     comment: str = Field(min_length=1, max_length=600)
     lane: str
     claim_id: str | None = None
+    rule_id: str | None = None
+    severity: Literal["note", "minor", "major", "critical"] = "note"
     source_path: str | None = None
     source_line: int | None = Field(default=None, ge=1)
     anchor: str | None = Field(default=None, max_length=150)
@@ -61,17 +64,21 @@ def read_packet(path, project_id, store, document):
     packet = FeedbackPacket.model_validate_json(raw)
     folder = path.resolve().parent
     claims = {c["id"]: s["id"] for s in document["sections"] for c in s["claims"]}
+    rules = document.get("rules", {})
     members = {row["path"]: row["line_count"] for row in document["inventory"]}
     output = []
     total = 0
     for item in packet.items:
         if item.claim_id and claims.get(item.claim_id) != item.section:
             raise ValueError("Feedback claim does not exist in its selected draft section.")
+        if item.rule_id and (item.rule_id not in rules or item.section != "rules" or
+                             item.claim_id and item.claim_id not in rules[item.rule_id]["claim_ids"]):
+            raise ValueError("Feedback rule does not exist in its selected draft section.")
         if item.source_path and (item.source_path not in members or
                 item.source_line is not None and item.source_line > members[item.source_path]):
             raise ValueError("Feedback source reference is outside the selected draft inventory.")
         record = item.model_dump(exclude={"attachments"})
-        record.update(id=uuid4().hex, attachments=[])
+        record.update(id=uuid4().hex, attachments=[], disposition="open")
         for entry in item.attachments:
             relative = Path(entry)
             attachment = (folder / relative).resolve()
@@ -101,7 +108,7 @@ def feedback_item(run, item_id):
 def feedback_text(items):
     parts = []
     for item in items:
-        target = " ".join(str(item[key]) for key in ("claim_id", "source_path", "source_line", "anchor") if item.get(key))
+        target = " ".join(str(item[key]) for key in ("claim_id", "rule_id", "source_path", "source_line", "anchor") if item.get(key))
         parts.append(f'{TITLES[item["section"]]} {target}: {item["comment"]}')
     result = "\n".join(parts)
     if len(result) > 4000:
@@ -112,6 +119,11 @@ def feedback_text(items):
 def approval_ready(run, draft):
     for packet in run.get("review_feedback", []):
         for item in packet["items"]:
+            if item["lane"] == "agent" and item.get("severity") == "critical":
+                if not item.get("addressed") or not any(
+                        item["id"] in row.get("feedback_ids", []) and packet["draft_revision"] < row["revision"] <= draft["revision"]
+                        for row in run["history"]):
+                    raise Conflict("Resolve critical SME agent feedback on a re-executed revision before approval.")
             if item["lane"] != "engineering":
                 continue
             addressed = item.get("addressed")

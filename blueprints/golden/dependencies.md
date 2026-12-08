@@ -13,3 +13,7 @@ Directed relationships; relationship type, source and target; resolution and evi
 ## Illustrative sample
 
 The inquiry reads ACCOUNTS by key. An export match exists; runtime overrides require confirmation.
+
+## Section acceptance
+
+Identify call sites, explicit targets and declared references. Preserve unresolved and ambiguous references, and separate call direction from change impact.
