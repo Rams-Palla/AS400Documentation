@@ -1,0 +1,43 @@
+{
+  "warehouse": {
+    "scenarios": [
+      {
+        "id": "W01",
+        "objective": "Reject requests that exceed available warehouse stock",
+        "source": [{"member": "BINPUT.SQLRPGLE", "start": 7, "end": 7, "tokens": ["if qty>available", "result='NOSTOCK'"]}],
+        "required_sections": ["rules"],
+        "narrative_terms": ["nostock"],
+        "concepts": [["requested", "qty", "quantity"], ["available", "stock"]],
+        "codes": ["NOSTOCK"],
+        "require_diagnostics": true
+      },
+      {
+        "id": "W02",
+        "objective": "Decrease warehouse stock only after validation",
+        "source": [{"member": "BINPUT.SQLRPGLE", "start": 8, "end": 9, "tokens": ["UNITS=UNITS-:qty"]}],
+        "required_sections": ["programs", "rules"],
+        "concepts": [["decrement", "subtract", "deduct", "decreas", "units-"], ["stocklevel", "stock", "units"]]
+      }
+    ]
+  },
+  "renamed": {
+    "scenarios": [
+      {
+        "id": "N01",
+        "objective": "Reject payment staging if existing and proposed values exceed the reserve",
+        "source": [{"member": "CASHSTAGE.SQLRPGLE", "start": 28, "end": 28, "tokens": ["amt+pend+paid>reserve", "POOLSHORT"]}],
+        "required_sections": ["rules"],
+        "narrative_terms": ["poolshort"],
+        "concepts": [["reserve"], ["pending", "pend"], ["paid"]],
+        "codes": ["POOLSHORT"]
+      },
+      {
+        "id": "N02",
+        "objective": "Stage a payment in the renamed cash-out table after the guards",
+        "source": [{"member": "CASHSTAGE.SQLRPGLE", "start": 30, "end": 30, "tokens": ["insert into cashout"]}],
+        "required_sections": ["programs", "rules"],
+        "concepts": [["cashout"], ["insert", "write", "persist", "creat"]]
+      }
+    ]
+  }
+}

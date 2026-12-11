@@ -1,8 +1,10 @@
 """Deterministic projections for the maintenance manual and quality gates."""
+import json
 import os
 import re
-from collections import Counter, defaultdict
 from bisect import bisect_right
+from collections import Counter, defaultdict
+from functools import lru_cache
 
 from .catalog import DATABASE_KINDS, blank_sql_literals, declared_build_targets, mask_sql_comments, sql_items
 from .store import digest
@@ -39,6 +41,8 @@ SQL_TARGETS = {
     "SQL delete": r"\bDELETE\s+FROM\s+",
 }
 SQL_OBJECT = r'(?:"[^"]+"|[\w@$#]+)(?:\s*[./]\s*(?:"[^"]+"|[\w@$#]+))?'
+EXPORTED_PROCEDURE = re.compile(r"^\s*EXPORT\s+SYMBOL\(\s*'([\w$#@.-]+)'", re.I)
+EXTERNAL_PROTOTYPE = re.compile(r"^\s*DCL-PR\s+[\w$#@]+\b[^;]*?\bEXTPROC\(\s*'([\w$#@.-]+)'", re.I)
 
 
 def normalized_target(target):
@@ -49,7 +53,29 @@ def redact_text(value):
     value = SECRET.sub(r"\1[redacted]", value)
     value = AUTH.sub(r"\1[redacted]", value)
     value = ENV_SECRET.sub(r"\1[redacted]", value)
-    return INSERT.sub(r"\1([data payload redacted])", redact_identifiers(value))
+    return INSERT.sub(r"\1([data payload redacted])", redact_identifiers(protect_literals(value)))
+
+
+@lru_cache(maxsize=8)
+def protected_literals(setting):
+    if not setting:
+        return None
+    try:
+        values = json.loads(setting)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("IBMI_PROTECTED_LITERALS must be a JSON array of strings.") from exc
+    if (not isinstance(values, list) or len(values) > 128 or any(
+            not isinstance(value, str) or not 1 <= len(value) <= 256 or "\n" in value or "\r" in value for value in values)):
+        raise ValueError("IBMI_PROTECTED_LITERALS must contain up to 128 single-line strings.")
+    if not values:
+        return None
+    alternatives = "|".join(re.escape(value) for value in sorted(set(values), key=len, reverse=True))
+    return re.compile(rf"(?<![\w$#@])(?:{alternatives})(?![\w$#@])")
+
+
+def protect_literals(value):
+    pattern = protected_literals(os.getenv("IBMI_PROTECTED_LITERALS", ""))
+    return pattern.sub("[protected literal redacted]", value) if pattern else value
 
 
 def redact_identifiers(value):
@@ -101,7 +127,7 @@ def redact_lines(lines, *, structural=False):
     for line in source.split("\n") if lines else ():
         line = SECRET.sub(r"\1[redacted]", line)
         line = AUTH.sub(r"\1[redacted]", line)
-        yield redact_identifiers(ENV_SECRET.sub(r"\1[redacted]", line))
+        yield redact_identifiers(protect_literals(ENV_SECRET.sub(r"\1[redacted]", line)))
 
 
 def redact_record(value):
@@ -143,7 +169,10 @@ def reconcile_edges(discovery, reviewed, snapshot):
     sql_sites = {}
     source_lines = {}
     build_aliases = defaultdict(set)
+    build_statements = {}
     for declaration in declared_build_targets(snapshot):
+        if declaration["source_path"]:
+            build_statements[declaration["path"], declaration["line"], declaration["member"]] = declaration["source_path"]
         if declaration["library"] and declaration["source_path"]:
             build_aliases[declaration["library"] + "." + declaration["object"]].add(declaration["source_path"])
 
@@ -188,6 +217,9 @@ def reconcile_edges(discovery, reviewed, snapshot):
         if edge["category"] in SQL_TARGETS and edge["start"] not in operation_lines(path, edge["category"], edge["target"]):
             continue
         row = {**edge, "provenance": "deterministic declaration", "evidence": [edge["id"]]}
+        if row["category"] == "build member" and (candidate := build_statements.get(
+                (path, row["start"], normalized_target(row["target"])))):
+            row.update(resolved=candidate, resolution="export candidate", resolution_basis="build command source file and object type")
         if edge["category"] == "program call" and re.match(r"\s*DCL-PR\b", source_lines[path][edge["start"] - 1], re.I):
             row["category"] = "program prototype"
         resolve_intended_target(row)
@@ -234,7 +266,33 @@ def reconcile_edges(discovery, reviewed, snapshot):
                 claims.append(row["claim_id"])
             if claims:
                 current["supporting_claims"] = list(dict.fromkeys(claims))
-    return list(deduplicated.values())
+    return [*deduplicated.values(), *binder_candidates(snapshot)]
+
+
+def binder_candidates(snapshot):
+    """Index exported binder symbols without inferring actual service-program deployment."""
+    symbols = defaultdict(list)
+    for path, member in snapshot.paths.items():
+        if member["kind"] == "Binder":
+            for number, row in enumerate(snapshot.lines(path), 1):
+                if export := EXPORTED_PROCEDURE.match(row):
+                    symbols[export[1]].append({"path": path, "line": number})
+    for path, member in snapshot.paths.items():
+        if member["kind"] not in {"RPGLE", "SQLRPGLE", "Copybook"}:
+            continue
+        for number, row in enumerate(snapshot.lines(path), 1):
+            prototype = EXTERNAL_PROTOTYPE.match(row)
+            if not prototype:
+                continue
+            matching = symbols[prototype[1]]
+            targets = {row["path"] for row in matching}
+            resolution = "runtime binding unverified" if len(targets) == 1 else "ambiguous" if targets else "unresolved"
+            ref = snapshot.read(path, number)
+            yield {"id": stable_id("binding", path, number, prototype[1]), "path": path, "start": number,
+                   "category": "external procedure prototype", "target": prototype[1], "resolution": resolution,
+                   "resolved": next(iter(targets)) if len(targets) == 1 else "", "provenance": "source declaration",
+                   **({"declaration": matching[0]} if len(targets) == 1 else {}),
+                   "evidence": [ref["id"]] if "id" in ref else []}
 
 
 def sql_projection(path, lines, database):

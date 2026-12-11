@@ -7,8 +7,8 @@
       "source": [
         {
           "member": "CLMPAYQ.SQLRPGLE",
-          "start": 23,
-          "end": 29,
+          "start": 28,
+          "end": 28,
           "tokens": [
             "NORESERVE"
           ]
@@ -17,6 +17,10 @@
       "narrative_terms": [
         "noreserve"
       ],
+      "required_sections": ["rules"],
+      "concepts": [["reserve"], ["pending", "pend"], ["paid"], ["exceed", "greater than", ">"]],
+      "require_rule_navigation": true,
+      "require_diagnostics": true,
       "codes": [
         "NORESERVE"
       ]
@@ -27,7 +31,7 @@
       "source": [
         {
           "member": "CLMPAYQ.SQLRPGLE",
-          "start": 27,
+          "start": 29,
           "end": 29,
           "tokens": [
             "ASSESSCAP"
@@ -37,6 +41,10 @@
       "narrative_terms": [
         "assesscap"
       ],
+      "required_sections": ["rules"],
+      "concepts": [["net", "assessment"], ["pending", "pend"], ["paid"], ["exceed", "greater than", ">"]],
+      "require_rule_navigation": true,
+      "require_diagnostics": true,
       "codes": [
         "ASSESSCAP"
       ]
@@ -301,6 +309,7 @@
           "member": "INREC.CPY",
           "start": 1,
           "end": 14,
+          "requires_semantics": false,
           "tokens": [
             "PIC"
           ]
@@ -359,6 +368,7 @@
           "member": "CFEAT.PF",
           "start": 1,
           "end": 11,
+          "requires_semantics": false,
           "tokens": [
             "RESAMT"
           ]
@@ -392,6 +402,7 @@
           "member": "PROCPR.RPGLEINC",
           "start": 1,
           "end": 4,
+          "requires_semantics": false,
           "tokens": [
             "EXTPGM"
           ]
@@ -438,6 +449,7 @@
       "narrative_terms": [
         "reconcil"
       ],
+      "required_sections": ["batch", "database", "structures"],
       "reconciliation": true
     }
   ]

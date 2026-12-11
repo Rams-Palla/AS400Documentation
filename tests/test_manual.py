@@ -162,7 +162,9 @@ def test_maintenance_manual_for_independent_inventory_application():
     snapshot = SourceEvidence(archive, discovery)
     ref = snapshot.spans(program)[0]["id"]
     claims = [{"id": "RULE", "section": "rules", "text": "NOCAPACITY is returned when the stock exceeds its limit.",
-               "evidence": [ref], "feature": "Stock placement", "heading": "Capacity check", "certainty": "observed"},
+               "evidence": [ref], "feature": "Stock placement", "heading": "Capacity check", "certainty": "observed",
+               "detail": {"kind": "business policy", "capability_type": "business", "evidence_locations": [
+                   {"evidence_id": ref, "start": 3, "end": 4, "role": "direct"}]}},
               {"id": "WRONG-SQL", "section": "dependencies", "text": "Delete BIN.",
                "evidence": [ref], "certainty": "observed"}]
     reviewed_edge = {"claim_id": "WRONG-SQL", "path": program, "target": "BIN", "resolved": "",

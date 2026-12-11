@@ -70,7 +70,7 @@ def database_model(doc, snapshot):
         for key in possibilities:
             aliases[key].append(row)
 
-    connections = {}
+    connections, predicates = {}, []
 
     def add(left, right, left_fields, right_fields, kind, path, line):
         key = (left["id"], right["id"], left_fields, right_fields, kind)
@@ -111,6 +111,13 @@ def database_model(doc, snapshot):
                     comparisons.append((a, field, b, target, line + statement.count("\n", 0, match.start())))
                     add(a, b, field, target, "observed SQL comparison", path, comparisons[-1][-1])
             if len(comparisons) > 1 and not re.search(r"\bOR\b|\bUNION\b", statement, re.I):
+                participants = {entity["id"] for left, _, right, _, _ in comparisons for entity in (left, right)}
+                predicates.append({"id": stable_id("predicate", path, *[(a["id"], f, b["id"], t, n)
+                                                                       for a, f, b, t, n in comparisons]),
+                                   "entities": sorted(participants), "basis": "observed conjunction, runtime unverified",
+                                   "comparisons": [{"source": a["id"], "field": field, "target": b["id"],
+                                                    "target_field": target, "path": path, "line": evidence}
+                                                   for a, field, b, target, evidence in comparisons]})
                 by_origin = defaultdict(list)
                 for a, field, b, target, evidence in comparisons:
                     by_origin[a["id"]].append((a, field, b, target, evidence))
@@ -122,7 +129,8 @@ def database_model(doc, snapshot):
                     for a, _, b, _, evidence in comparison:
                         add(a, b, fields, description, "conjunctive SQL predicate", path, evidence)
             line += statement.count("\n")
-    return {"entities": entities, "relationships": list(connections.values())}
+    unique = {row["id"]: row for row in predicates}
+    return {"entities": entities, "relationships": list(connections.values()), "composite_predicates": list(unique.values())}
 
 
 def developer_index(doc, snapshot):
@@ -134,6 +142,10 @@ def developer_index(doc, snapshot):
         return model
     model["runtime_settings"] = list(declared_build_targets(snapshot))
     claims = {row["id"]: row for section in doc["sections"] for row in section["claims"]}
+    features_by_claim = {ident: feature["name"] for feature in doc["features"] for ident in feature["rules"] + feature["units"]}
+    associations_by_rule = defaultdict(list)
+    for association in doc.get("feature_associations", []):
+        associations_by_rule[association["rule"]].append(association["program"])
     traced = defaultdict(list)
     for trace in doc["traceability"]:
         if trace["section"] in {"programs", "rules", "interfaces", "security", "batch", "screens"}:
@@ -148,6 +160,7 @@ def developer_index(doc, snapshot):
     access = defaultdict(list)
     for row in doc["data_access"]:
         access[row["program"]].append(row)
+    coverage = {row["path"]: row for row in doc.get("source_coverage_ledger", [])}
     for member in doc["inventory"]:
         path, kind = member["path"], member["kind"]
         if kind == "Interface sample" and path in snapshot.files:
@@ -168,17 +181,20 @@ def developer_index(doc, snapshot):
             continue
         ordered = {}
         for trace, ref in sorted(traced[path], key=lambda row: row[1]["start"]):
+            direct_lines = [loc["start"] for loc in ref.get("locations", []) if loc["role"] == "direct"]
+            if ref.get("locations") and not direct_lines:
+                continue
             ordered.setdefault(trace["claim_id"], {"id": trace["claim_id"], "section": trace["section"],
-                                                   "line": ref["start"]})
+                                                   "line": min(direct_lines, default=ref["start"])})
         routes = []
         for edge in sorted(calls[path], key=lambda row: row["start"]):
             code = lines[edge["start"] - 1] if 1 <= edge["start"] <= len(lines) else ""
             condition = re.match(r"\s*(?:WHEN|IF|ELSEIF)\s+([^;]+);", code, re.I)
             routes.append({**edge, "condition": condition[1] if condition else None})
-        program = model["programs"][path] = {"entries": list(ordered.values()), "callers": inbound[path],
+        program = model["programs"][path] = {"entries": sorted(ordered.values(), key=lambda row: row["line"]), "callers": inbound[path],
                                            "calls": routes,
                                            "data": access[path], "outcomes": [], "transaction_sites": [],
-                                           "counter_sites": []}
+                                           "counter_sites": [], "coverage": coverage.get(path)}
         for line, code in code_lines(lines, kind):
             if command := re.match(r"^(?:EXEC\s+SQL\s+)?(COMMIT|ROLLBACK|STRCMTCTL|ENDCMTCTL)\b", code, re.I):
                 program["transaction_sites"].append({"line": line, "operation": command[1].upper()})
@@ -190,15 +206,18 @@ def developer_index(doc, snapshot):
         for site in result_sites(path, lines, kind):
             direct = {trace["claim_id"] for trace, ref in traced[path]
                       if ref["start"] <= site["result_line"] <= ref["end"] and
-                      (re.search(r"(?<![\w-])" + re.escape(site["code"]) + r"(?![\w-])",
-                                 claims[trace["claim_id"]]["text"] + " " + str(claims[trace["claim_id"]].get("detail")), re.I)
-                       or claims[trace["claim_id"]]["semantic_review"] == "supported" and
-                       any(loc["role"] == "direct" and loc["end"] - loc["start"] <= 3 and
-                           loc["start"] <= site["result_line"] <= loc["end"] for loc in ref.get("locations", [])))}
+                      (claims[trace["claim_id"]]["semantic_review"] == "supported" and any(
+                          loc["role"] == "direct" and loc["start"] <= site["result_line"] <= loc["end"]
+                          and (loc["end"] - loc["start"] <= 3 or re.search(
+                              r"(?<![\w-])" + re.escape(site["code"]) + r"(?![\w-])", claims[trace["claim_id"]]["text"], re.I))
+                          for loc in ref.get("locations", [])) or
+                       not doc.get("source_coverage_ledger") and re.search(
+                           r"(?<![\w-])" + re.escape(site["code"]) + r"(?![\w-])", claims[trace["claim_id"]]["text"], re.I))}
             site["id"] = stable_id("symptom", path, site["line"], site["code"])
             site["rules"] = sorted(ident for ident in direct if claims[ident]["section"] == "rules")
-            site["programs"] = sorted(ident for ident in direct if claims[ident]["section"] == "programs")
-            site["features"] = sorted({claims[ident]["feature"] for ident in direct if claims[ident].get("feature")})
+            site["programs"] = sorted({ident for ident in direct if claims[ident]["section"] == "programs"} |
+                                      {unit for rule in site["rules"] for unit in associations_by_rule[rule]})
+            site["features"] = sorted({features_by_claim[ident] for ident in direct if ident in features_by_claim})
             details = [claims[ident].get("detail") or {} for ident in sorted(direct)]
             site["guidance"] = {key: list(dict.fromkeys(value for detail in details for value in detail.get(key, [])))
                                 for key in ("diagnostics", "recovery", "maintenance_impact")}
@@ -207,11 +226,18 @@ def developer_index(doc, snapshot):
         if kind == "CL":
             steps = [{"line": line, "command": "Submit" if SUBMIT.match(code) else "Call",
                       "target": next((row["resolved"] for row in calls[path] if row["start"] == line), None),
-                      "source": code[:240]} for line, code in code_lines(lines, kind)
+                      "source": code[:240], "scope": "submitted job" if SUBMIT.match(code) else "driver call"}
+                     for line, code in code_lines(lines, kind)
                      if SUBMIT.match(code) or CALL.match(code)]
             if steps:
                 model["batch_flows"].append({"path": path, "steps": steps})
     model["database"] = database_model(doc, snapshot)
+    for flow in model["batch_flows"]:
+        for step in flow["steps"]:
+            step["observed_child_calls"] = [
+                {"path": row["path"], "resolved": row["resolved"], "line": row["start"],
+                 "condition": row.get("condition"), "scope": "inside called member"}
+                for row in model["programs"].get(step["target"], {}).get("calls", [])]
     site_counts = Counter(site["code"].upper() for site in model["troubleshooting"])
     trace_by_id = {trace["claim_id"]: trace["evidence"] for trace in doc["traceability"]}
     notes_by_code = defaultdict(list)
@@ -245,6 +271,9 @@ def developer_index(doc, snapshot):
             "program": path, "display": access_row["target_path"], "format": access_row["target"], "line": access_row["line"],
             "behavior": [row["id"] for row in model["programs"].get(path, {}).get("entries", [])
                          if row["section"] in {"screens", "programs"}],
+            "rule_ids": [row["id"] for row in model["programs"].get(path, {}).get("entries", []) if row["section"] == "rules"],
+            "program_calls": model["programs"].get(path, {}).get("calls", []),
+            "runtime_verification": "native 5250 execution unverified",
         })
     note_text = "\n".join(row["instruction"].upper() for row in model["operations_notes"])
     for path, member in snapshot.paths.items():
@@ -271,6 +300,8 @@ def developer_index(doc, snapshot):
             model["lifecycle_views"].append({"feature": feature["id"], "name": feature["name"],
                 "subfunctions": feature.get("subfunctions", {}), "blocks": [
                     {"claim_id": ident, "steps": (claims[ident].get("detail") or {}).get("steps", []),
-                     "branches": (claims[ident].get("detail") or {}).get("branches", [])} for ident in feature["units"]],
+                     "branches": (claims[ident].get("detail") or {}).get("branches", []),
+                     "transitions": (claims[ident].get("detail") or {}).get("transitions", [])}
+                    for ident in feature["units"]],
                 "observed_calls": [edge for path in sorted(programs) for edge in calls[path] if edge["resolved"] in programs]})
     return model

@@ -1,10 +1,12 @@
 """Shared MAF role contracts, instructions and request-scoped tools."""
 import asyncio
 import json
+from enum import Enum
+from functools import lru_cache
 
-from pydantic import ValidationError
+from pydantic import ValidationError, create_model
 
-from .agents import AgentContext, blueprint, output_contract, section_template
+from .agents import AgentContext, SourceAuthorOutput, SourceClaim, blueprint, output_contract, section_template
 from .config import ROOT
 from .direct import InvocationResult
 from .rework import ReworkInput, ReworkPlan
@@ -17,6 +19,42 @@ class InvalidModelOutput(RuntimeError):
 
 class OutputValidationFailed(InvalidModelOutput):
     """The structured response remained invalid after the model retry."""
+
+
+def remap_claim_evidence(claim, ids):
+    row = {**claim, "evidence": [ids.get(key, key) for key in claim.get("evidence", [])]}
+    if detail := claim.get("detail"):
+        if "evidence_locations" in detail:
+            row["detail"] = {**detail, "evidence_locations": [
+                {**location, "evidence_id": ids.get(location["evidence_id"], location["evidence_id"])}
+                for location in detail["evidence_locations"]]}
+    return row
+
+
+def alias_request_evidence(context):
+    """Use short IDs in authoring requests and retain the real source IDs for validation."""
+    keys = {ref["id"]: f"R{number}" for number, ref in enumerate(context.evidence, 1)}
+    return context.model_copy(update={
+        "evidence": [{**ref, "id": keys[ref["id"]]} for ref in context.evidence],
+        "claims": [remap_claim_evidence(row, keys) for row in context.claims],
+        "static_hints": [{**row, "support_id": keys.get(row["support_id"], row["support_id"])}
+                         if "support_id" in row else row for row in context.static_hints],
+    }), {alias: source for source, alias in keys.items()}
+
+
+def restore_evidence_ids(output, aliases):
+    return {**output, "claims": [remap_claim_evidence(claim, aliases) for claim in output["claims"]]}
+
+
+@lru_cache(maxsize=64)
+def scoped_author_contract(sections, references):
+    section = Enum("RequestedSection", {f"section_{i}": value for i, value in enumerate(sections)}, type=str)
+    fields = {"section": (section, ...)}
+    if references:
+        evidence = Enum("RequestEvidence", {f"ref_{i}": value for i, value in enumerate(references)}, type=str)
+        fields["evidence"] = (list[evidence], ...)
+    claim = create_model("ScopedAuthorFinding", __base__=SourceClaim, **fields)
+    return create_model("ScopedAuthorOutput", __base__=SourceAuthorOutput, claims=(list[claim], ...))
 
 
 def make_agent(role, context, client, feedback_routing, sources, source_reads):
@@ -56,7 +94,8 @@ def make_agent(role, context, client, feedback_routing, sources, source_reads):
             return json.dumps(found, ensure_ascii=False)
 
         tools.append(tool(read_source))
-    schema = output_contract(role, sources is not None)
+    schema = (scoped_author_contract(tuple(dict.fromkeys(context.sections)), tuple(allowed))
+              if role == "A3" and sources is not None and context.sections else output_contract(role, sources is not None))
     return Agent(client=client, name=role, instructions=prompt, tools=tools), schema
 
 
@@ -64,6 +103,9 @@ async def run_role(role, payload, client, model, *, feedback_routing=False, sour
     from agent_framework.exceptions import ChatClientException
 
     context = (ReworkInput if feedback_routing else AgentContext).model_validate(payload)
+    aliases = {}
+    if role == "A3" and sources is not None and not feedback_routing:
+        context, aliases = alias_request_evidence(context)
     source_reads = []
     agent, schema = make_agent(role, context, client, feedback_routing, sources, source_reads)
     for attempt in range(2):
@@ -108,6 +150,9 @@ async def run_role(role, payload, client, model, *, feedback_routing=False, sour
         else:
             break
     usage = response.usage_details or {}
-    return InvocationResult(role=role, model=model, data=result.model_dump(),
+    data = result.model_dump(mode="json")
+    if aliases:
+        data = restore_evidence_ids(data, aliases)
+    return InvocationResult(role=role, model=model, data=data,
                             input_tokens=usage.get("input_token_count") or 0,
                             output_tokens=usage.get("output_token_count") or 0, source_reads=source_reads)

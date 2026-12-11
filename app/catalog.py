@@ -24,13 +24,14 @@ BUILD_TYPES = {
 }
 BUILD_OBJECT = re.compile(r"\b(?:PGM|MODULE|FILE)\(\s*([\w@$#]+)(?:[/.]([\w@$#]+))?\s*\)", re.I)
 BUILD_MEMBER = re.compile(r"\bSRCMBR\(\s*([\w@$#]+)\s*\)", re.I)
+BUILD_SOURCE = re.compile(r"\bSRCFILE\(\s*(?:([\w@$#]+)[/.])?([\w@$#]+)\s*\)", re.I)
 
 
 def declared_build_targets(snapshot):
     """Link literal IBM i compile targets to one compatible exported member."""
     members = defaultdict(list)
     for path, row in snapshot.paths.items():
-        members[row["member"].upper()].append((path, row["kind"]))
+        members[row["member"].upper()].append((path, row))
     for path, row in snapshot.paths.items():
         if row["kind"] != "CL":
             continue
@@ -44,7 +45,11 @@ def declared_build_targets(snapshot):
             obj = target[2] or target[1]
             member = BUILD_MEMBER.search(code)
             name = member[1] if member else obj
-            candidates = [source for source, kind in members[name] if kind in BUILD_TYPES[directive]]
+            source_file = BUILD_SOURCE.search(code)
+            candidates = [source for source, entry in members[name] if entry["kind"] in BUILD_TYPES[directive]
+                          and (not source_file or source_file[2] == entry["source_file"].upper())
+                          and (not source_file or not source_file[1] or source_file[1] == entry["library"].upper()
+                               or not entry["library"])]
             yield {"path": path, "line": line, "object": obj, "library": library, "member": name,
                    "source_path": candidates[0] if len(candidates) == 1 else None, "directive": directive}
 
@@ -247,12 +252,14 @@ def feature_index(claims):
     identities = defaultdict(set)
     preferred = Counter()
     for claim in claims:
-        if claim["section"] in {"programs", "rules"} and claim.get("semantic_review") == "supported":
+        if claim["section"] in {"programs", "rules", "overview"} and claim.get("semantic_review") == "supported":
             name = feature_key(claim.get("feature"))
             detail = claim.get("detail") or {}
-            kind = detail.get("capability_type") or "business"
+            kind = detail.get("capability_type") or "unresolved"
             if name:
-                preferred[kind, name] += 1
+                if claim["section"] == "overview" and not detail.get("equivalent_feature_labels"):
+                    continue
+                preferred[kind, name] += len(claims) + 1 if claim["section"] == "overview" else 1
                 for synonym in detail.get("equivalent_feature_labels", []):
                     if alias := feature_key(synonym):
                         identities[kind, alias].add(name)
@@ -276,11 +283,11 @@ def feature_index(claims):
             continue
         name = " ".join((claim.get("feature") or "").split())
         detail = claim.get("detail") or {}
-        kind = detail.get("capability_type") or "business"
+        kind = detail.get("capability_type") or "unresolved"
         key = feature_key(name)
         _, key = root((kind, key))
         group = groups.setdefault((kind, key), {"id": "feature-" + digest(f"{kind}/{key}".encode())[:24],
-                                        "name": name or "Functionality unresolved", "units": [], "rules": [],
+                                        "name": (name if feature_key(name) == key else key.title()) or "Functionality unresolved", "units": [], "rules": [],
                                         "kind": kind, "domain": detail.get("domain"), "subfunctions": {}})
         if feature_key(name) == key:
             group["name"] = name or "Functionality unresolved"
@@ -290,7 +297,7 @@ def feature_index(claims):
     return sorted(groups.values(), key=lambda row: (row["name"] == "Functionality unresolved", row["name"].casefold()))
 
 
-def feature_associations(features, traces, inventory, claims=()):
+def feature_associations(features, traces, inventory, claims=(), edges=()):
     """Link independently reviewed semantic associations with precise source support."""
     groups = {ident: feature["id"] for feature in features for ident in feature["units"] + feature["rules"]}
     by_id = {claim["id"]: claim for claim in claims}
@@ -303,6 +310,21 @@ def feature_associations(features, traces, inventory, claims=()):
             if ref["path"] in programs and ref["verification"] == "verified snapshot":
                 by_member[ref["path"]][trace["section"]].append((trace["claim_id"], ref))
     pairs = defaultdict(set)
+
+    def reviewed_branches(claim):
+        if claim.get("semantic_review") != "supported":
+            return set()
+        return {tuple(" ".join((branch.get(key) or "").casefold().split()) for key in ("condition", "action", "outcome"))
+                for branch in (claim.get("detail") or {}).get("branches", [])
+                if branch.get("condition") and branch.get("action") and branch.get("outcome")}
+
+    fingerprints = {ident: reviewed_branches(row) for ident, row in by_id.items()}
+    direct = defaultdict(list)
+    for path, sections in by_member.items():
+        for entries in sections.values():
+            for ident, ref in entries:
+                direct[ident].extend((path, loc["start"], loc["end"])
+                                     for loc in ref.get("locations", []) if loc["role"] == "direct")
     for path, sections in by_member.items():
         for program, unit_ref in sections["programs"]:
             for rule, rule_ref in sections["rules"]:
@@ -316,8 +338,30 @@ def feature_associations(features, traces, inventory, claims=()):
                         if u["role"] != "direct" or r["role"] != "direct":
                             continue
                         start, end = max(u["start"], r["start"]), min(u["end"], r["end"])
-                        if start <= end and (explicitly_related or groups[program] == groups[rule]):
+                        same_branch = (u["start"], u["end"]) == (r["start"], r["end"]) and end - start <= 3 and bool(
+                            fingerprints[program].intersection(fingerprints[rule]))
+                        if start <= end and (explicitly_related or groups[program] == groups[rule] or same_branch):
                             pairs[program, rule].add((path, start, end))
+    titles = defaultdict(list)
+    for ident in groups:
+        claim = by_id.get(ident, {})
+        if claim.get("heading") and claim.get("semantic_review") == "supported" and claim["section"] == "programs":
+            titles[feature_key(claim["heading"])].append(ident)
+    connected = {(edge["path"], edge["resolved"]) for edge in edges
+                 if edge.get("resolved") and edge["category"] in {"program call", "program invocation"}}
+    for rule in groups:
+        decision = by_id.get(rule, {})
+        if decision.get("section") != "rules" or decision.get("semantic_review") != "supported":
+            continue
+        for heading in (decision.get("detail") or {}).get("related_unit_headings", []):
+            options = [unit for unit in titles[feature_key(heading)] if groups[unit] == groups[rule]]
+            if len(options) != 1:
+                continue
+            unit = options[0]
+            for u in direct[unit]:
+                for r in direct[rule]:
+                    if (u[0], r[0]) in connected or (r[0], u[0]) in connected:
+                        pairs[unit, rule].update((u, r))
     return [{"program": program, "rule": rule,
              "source": [{"path": path, "start": start, "end": end} for path, start, end in sorted(refs)]}
             for (program, rule), refs in sorted(pairs.items())]

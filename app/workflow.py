@@ -4,8 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from .agents import blueprint, output_contract, repair_qualified_claims, run_agent
+from .agents import blueprint, output_contract, recover_omissions, repair_qualified_claims, run_agent
 from .assembly import assemble, package
+from .completeness import supported_entries
 from .config import AGENT_RUNTIME, MODE
 from .direct import DirectModelError, direct_settings
 from .discovery import discover, unpack
@@ -179,10 +180,15 @@ def execute(store, task, agent=None):
         if phase == "documentation":
             prior = get_input(store, run, "analysis")
             selected = run.get("documentation_rework")
-            result = run_agent("A3", discovery, [prior["A1"], prior["A2"]], feedback, cache, sources,
+            preceding = read_json(store, selected["key"]) if selected else None
+            inputs = [prior["A1"], prior["A2"]]
+            if (sources is not None and selected and selected["section"] in {"overview", "architecture"}
+                    and selected.get("review_key")):
+                reviewed = read_json(store, selected["review_key"])
+                inputs.insert(0, {"claims": supported_entries(preceding, reviewed), "gaps": []})
+            result = run_agent("A3", discovery, inputs, feedback, cache, sources,
                                section=selected["section"] if selected else None)
             if selected:
-                preceding = read_json(store, selected["key"])
                 fresh_claims = result["claims"]
                 ids = {entry["id"]: f'R{run["revision"]}-{entry["id"]}' for entry in fresh_claims}
                 result["claims"] = [
@@ -207,6 +213,8 @@ def execute(store, task, agent=None):
                     preceding = None
             if preceding:
                 target = selected["section"]
+                earlier_additions = [entry for entry in preceding.get("added_claims", []) if entry["section"] != target]
+                combined_claims = [*draft["claims"], *earlier_additions]
                 changed = [entry for entry in draft["claims"] if entry["section"] == target]
                 review_scope = changed
                 if direct_review:
@@ -215,11 +223,12 @@ def execute(store, task, agent=None):
                     prior_repairs = preceding.get("repaired_claims", {})
                     revised_context = [*changed, *replaced, *(prior_repairs[entry["id"]] for entry in replaced
                                                                if entry["id"] in prior_repairs)]
-                    review_scope = [entry for entry in draft["claims"] if entry["section"] == target or
+                    review_scope = [entry for entry in combined_claims if entry["section"] == target or
                                     any(related(prior_repairs.get(entry["id"], entry), other) or related(entry, other)
                                         for other in revised_context)]
                 result = run_agent("A4", discovery, [{**draft, "claims": review_scope}], feedback, cache, sources)
-                kept = {entry["id"] for entry in draft["claims"]} - {entry["id"] for entry in review_scope}
+                kept = {entry["id"] for entry in combined_claims} - {entry["id"] for entry in review_scope}
+                result["added_claims"] = earlier_additions
                 result["issues"] = [*(item for item in preceding["issues"] if item["claim_id"] in kept),
                                     *result["issues"]]
                 result["verdicts"] = [*(item for item in preceding.get("verdicts", []) if item["claim_id"] in kept),
@@ -233,6 +242,8 @@ def execute(store, task, agent=None):
                 result = run_agent("A4", discovery, [draft], feedback, cache, sources)
                 if sources is not None and direct_review:
                     result = repair_qualified_claims(discovery, draft, result, cache, sources)
+                    analysis = get_input(store, run, "analysis")
+                    result = recover_omissions(discovery, draft, result, cache, sources, analysis.values())
         runtime = result["metrics"]
     elif phase == "assembly":
         snapshot = sources or SourceEvidence(store.read(run["source"]["key"]), discovery)

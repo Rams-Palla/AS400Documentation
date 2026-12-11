@@ -431,6 +431,21 @@
     "risk_register": {"type": "array", "items": {"type": "object"}},
     "data_access": {"type": "array", "items": {"type": "object"}},
     "field_usage": {"type": "array", "items": {"type": "object"}},
+    "source_coverage_ledger": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "id", "walkthrough_claims", "unresolved_locations", "structurally_complete"],
+        "properties": {
+          "path": {"type": "string"},
+          "id": {"type": "string"},
+          "walkthrough_claims": {"type": "array", "items": {"type": "string"}},
+          "unresolved_locations": {"type": "array", "items": {"type": "object"}},
+          "structurally_complete": {"type": "boolean"}
+        }
+      }
+    },
+    "member_coverage": {"type": "array", "items": {"type": "object", "required": ["path", "retained", "independent_validation"]}},
     "screen_formats": {"type": "array", "items": {"type": "object"}},
     "maintenance": {
       "type": "object",

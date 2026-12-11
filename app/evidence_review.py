@@ -6,7 +6,7 @@ import time
 from collections import Counter
 from email.utils import parsedate_to_datetime
 
-from .direct import DirectAgent, DirectModelError, StructuredOutputError
+from .direct import DirectAgent, DirectModelError, ModelInvocationTimeout, StructuredOutputError
 from .manual import redact_record
 from .store import digest, encode
 from .telemetry import record
@@ -98,13 +98,17 @@ def related(left, right):
 
 def subset(payload, claims):
     ids = {ident for claim in claims for ident in claim["evidence"]}
-    return {**payload, "claims": claims, "evidence": [ref for ref in payload["evidence"] if ref["id"] in ids],
+    origin = {ref["path"] for ref in payload["evidence"] if ref["id"] in ids and "path" in ref}
+    hints = [row for row in payload.get("static_hints", []) if row.get("path") in origin or row.get("export_candidate") in origin]
+    ids.update(row["support_id"] for row in hints if "support_id" in row)
+    return {**payload, "claims": claims, "static_hints": hints,
+            "evidence": [ref for ref in payload["evidence"] if ref["id"] in ids],
             "sections": list(dict.fromkeys(claim["section"] for claim in claims))}
 
 
 def review_signature(settings, assets, schema, sources):
-    return digest(encode(["evidence-review-v1", settings, assets, schema.model_json_schema(),
-                          sources.archive_sha256 if sources is not None else None]))
+    return digest(encode(["evidence-review-v2", settings, assets, schema.model_json_schema(),
+                          [sources.archive_sha256, sources.policy_signature] if sources is not None else None]))
 
 
 async def run_reviews(contexts, settings, assets, schema, totals, cache, sources):
@@ -176,7 +180,9 @@ async def run_reviews(contexts, settings, assets, schema, totals, cache, sources
             returned = [row["claim_id"] for row in value["verdicts"]]
             if len(returned) != len(ids) or set(returned) != ids:
                 raise StructuredOutputError("Each assertion must have exactly one verdict.")
-        except StructuredOutputError as exc:
+        except (StructuredOutputError, ModelInvocationTimeout) as exc:
+            if isinstance(exc, ModelInvocationTimeout):
+                totals["timed_out_requests"] = totals.get("timed_out_requests", 0) + 1
             if len(claims) <= 1:
                 raise DirectModelError(f"Batch {number}: {exc}") from exc
             midpoint = len(claims) // 2

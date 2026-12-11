@@ -9,6 +9,9 @@ from zipfile import ZipFile
 import pytest
 
 from app import agents, cli, direct, rework, workflow
+from app.agent_runner import alias_request_evidence, restore_evidence_ids
+from app.agent_runner import scoped_author_contract
+from pydantic import ValidationError
 from app.discovery import discover
 from app.evidence_review import ReviewRateLimit, review_batches
 from app.source_evidence import SourceEvidence
@@ -83,11 +86,12 @@ def model_wire(monkeypatch, incomplete_responses):
                 output["claims"].append({"section": section, "text": "The inquiry returns when the account is blank.",
                                          "feature": "Account inquiry", "heading": heading, "certainty": "observed",
                                          "evidence": [evidence["id"]]})
-        if context.get("scope", "").startswith("Application-level documentation") and "claims" in schema:
+        if context.get("scope", "").startswith(("Application-level documentation", "Member authoring:")) and "claims" in schema:
             assert "Content contract" in str(payload) and "Illustrative sample" in str(payload)
             for entry in context["claims"]:
-                if entry.get("feature") == "Account inquiry":
-                    claim = {k: entry[k] for k in ("section", "text", "feature", "heading", "certainty", "evidence")}
+                if entry.get("heading") in {"Load account details", "Reject empty selection"} and entry["section"] in context["sections"]:
+                    claim = {k: entry[k] for k in ("section", "text", "heading", "evidence")}
+                    claim.update(feature="Account inquiry", certainty="observed")
                     if context["feedback"]:
                         claim["text"] = "A blank account selection ends the inquiry before processing."
                     output["claims"].append(claim)
@@ -149,6 +153,51 @@ def model_wire(monkeypatch, incomplete_responses):
 
     monkeypatch.setattr(openai, "AsyncOpenAI", model_client)
     return called
+
+
+def test_request_local_evidence_ids_restore_citations_without_rewriting_source():
+    original = 'S' + 'e' * 32 + '-1'
+    request = agents.AgentContext(evidence=[{'id': original, 'source': original}],
+                                  claims=[{'id': 'C1', 'evidence': [original], 'text': original}],
+                                  feedback='', sections=['programs'])
+    context, mapping = alias_request_evidence(request)
+    short = context.evidence[0]['id']
+    assert short != original and len(short) < 10
+    assert context.evidence[0]['source'] == context.claims[0]['text'] == original
+    assert context.claims[0]['evidence'] == [short]
+    value = {'claims': [{'evidence': [short, 'invented'], 'detail': {'evidence_locations': [{'evidence_id': short}]}}]}
+    restored = restore_evidence_ids(value, mapping)
+    assert restored['claims'][0]['evidence'] == [original, 'invented']
+    assert restored['claims'][0]['detail']['evidence_locations'][0]['evidence_id'] == original
+
+
+def test_authoring_retries_when_every_model_citation_is_invalid(model_wire, monkeypatch):
+    attempts = []
+
+    async def model(agent, payload, **kwargs):
+        attempts.append(payload)
+        evidence = 'bad-id' if len(attempts) == 1 else payload['evidence'][0]['id']
+        return direct.InvocationResult(role='A3', model='gpt-5-mini', input_tokens=10, output_tokens=5,
+            data={'claims': [{'section': 'programs', 'text': 'The fixture returns.', 'evidence': [evidence]}], 'gaps': []})
+
+    monkeypatch.setattr(direct.DirectAgent, 'invoke', model)
+    ctx = agents.AgentContext(evidence=[{'id': 'true-id', 'path': 'source'}], claims=[], feedback='', sections=['programs'])
+    responses, metrics, _ = asyncio.run(agents.remote_analysis('A3', [ctx]))
+    assert len(attempts) == 2 and len(responses) == 1
+    assert responses[0]['claims'][0]['evidence'] == ['true-id']
+    assert metrics['requests'] == 2 and metrics['input_tokens'] == 20 and metrics['scope_retries'] == 1
+
+
+def test_application_synthesis_schema_requires_requested_section_and_allowed_citations():
+    schema = scoped_author_contract(('overview',), ('R1', 'R2'))
+    finding = {'section': 'programs', 'text': 'Supported overview observation.', 'certainty': 'observed',
+               'evidence': ['R1']}
+    with pytest.raises(ValidationError):
+        schema.model_validate({'claims': [finding], 'gaps': []})
+    finding['section'] = 'overview'
+    with pytest.raises(ValidationError):
+        schema.model_validate({'claims': [{**finding, 'evidence': ['R3']}], 'gaps': []})
+    assert schema.model_validate({'claims': [finding], 'gaps': []}).claims[0].section == 'overview'
 
 
 def test_rejects_a_different_review_deployment(model_wire, monkeypatch, capsys):
@@ -232,6 +281,23 @@ def test_a4_splits_a_batch_after_structured_output_retry(model_wire, incomplete_
     output, metrics, _ = asyncio.run(agents.remote_analysis("A4", [context]))
     assert [row["claim_id"] for batch in output for row in batch["verdicts"]] == ["one", "two"]
     assert metrics["split_batches"] == 1 and metrics["http_requests"] == 4
+
+
+def test_a4_timeout_splits_without_restarting_completed_reviews(model_wire, monkeypatch):
+    original = direct.DirectAgent.invoke
+
+    async def timeout_large_batch(agent, payload, **kwargs):
+        if len(payload["claims"]) > 1:
+            raise direct.ModelInvocationTimeout("Fixture invocation timeout.")
+        return await original(agent, payload, **kwargs)
+
+    monkeypatch.setattr(direct.DirectAgent, "invoke", timeout_large_batch)
+    group = agents.AgentContext(evidence=[], feedback="", sections=["batch"], claims=[
+        {"id": ident, "section": "batch", "text": "Batch narrative", "evidence": []} for ident in ("a", "b")])
+    output, metrics, _ = asyncio.run(agents.remote_analysis("A4", [group]))
+    assert [row["claim_id"] for batch in output for row in batch["verdicts"]] == ["a", "b"]
+    assert metrics["timed_out_requests"] == metrics["split_batches"] == 1
+    assert model_wire == ["gpt-5.1", "gpt-5.1"]
 
 
 def test_interactive_review_revises_only_selected_section_and_publishes(model_wire, monkeypatch, tmp_path, capsys):

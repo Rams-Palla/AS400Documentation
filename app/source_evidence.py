@@ -1,4 +1,5 @@
 """Bounded, read-only evidence from a run's immutable IBM i source export."""
+import os
 import re
 from collections import defaultdict
 from functools import lru_cache
@@ -18,6 +19,9 @@ class SourceEvidence:
         if digest(archive) != discovery["archive_sha256"]:
             raise ValueError("Source archive does not match the discovery fingerprint.")
         self.archive_sha256 = discovery["archive_sha256"]
+        self.policy = os.getenv("IBMI_SQL_EVIDENCE_POLICY", "structured")
+        protected = os.getenv("IBMI_PROTECTED_LITERALS", "")
+        self.policy_signature = digest(f"projected-source-v2:{self.policy}:{protected}".encode())
         self.files = unpack(archive)
         self.metadata = manifest(self.files)
         self.paths = {row["path"]: row for row in discovery["inventory"] if row["kind"] in SOURCE_KINDS}

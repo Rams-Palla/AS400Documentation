@@ -156,6 +156,25 @@ def member_declarations(member, lines, layouts):
         record = symbol(layout["name"], "SQL table" if kind == "Db2 SQL" else "Record format", layout["line"])
         symbols.append(record)
         symbols.extend(symbol(field["name"], f'Field in {layout["name"]}', field["line"]) for field in layout["fields"])
+    if kind in RPG:
+        for contract in contracts:
+            if contract["kind"] != "Procedure interface":
+                continue
+            body = []
+            for number, code in code_lines(lines, kind):
+                if number <= contract["line"]:
+                    continue
+                if re.match(r"^(?:END|DCL)-PROC\b", code, re.I):
+                    break
+                body.append((number, code))
+            for parameter in contract["parameters"]:
+                symbol_code = re.escape(parameter["name"])
+                assignment = re.compile(rf"(?:^|;)\s*(?:EVAL\s+)?{symbol_code}(?:\.[\w@$#]+)?\s*(?:=|\+=|-=|\*=|/=)(?!=)", re.I)
+                writes = [number for number, code in body if assignment.search(code)]
+                if writes:
+                    parameter["observed_writes"] = writes
+                    if parameter["direction"] is None:
+                        parameter["direction_evidence"] = "Assigned by the callee; input consumption and caller use are separate."
     return sorted(symbols, key=lambda row: (row["line"], row["name"], row["kind"])), contracts, operations
 
 
@@ -227,6 +246,7 @@ def build_reference(doc, snapshot):
             for contract in obj["contracts"]:
                 anchors[path].update(param["line"] for param in contract["parameters"])
     upstream = defaultdict(set)
+    copybook_links = defaultdict(set)
     for edge in doc["edges"]:
         path = edge["path"]
         if path not in members:
@@ -237,20 +257,23 @@ def build_reference(doc, snapshot):
                         "line": edge["start"], "resolution": edge["resolution"], "claim": edge.get("claim_id")}
         if edge.get("declaration"):
             relationship["declaration"] = edge["declaration"]
+            if "path" in edge["declaration"] and "line" in edge["declaration"]:
+                anchors[edge["declaration"]["path"]].add(edge["declaration"]["line"])
         if snapshot and path in snapshot.paths and 1 <= edge["start"] <= members[path]["line_count"]:
             anchors[path].add(edge["start"])
         members[path]["outgoing"].append(relationship)
         if target in members:
             members[target]["incoming"].append(relationship)
             upstream[target].add(path)
+            if label == "copybook":
+                copybook_links[path].add(target)
     for path, member in members.items():
-        included = {edge["to"] for edge in member["outgoing"] if edge["type"] == "copybook" and edge["to"] in members}
+        included = reachable(path, copybook_links)
         member["included_contracts"] = [{"path": source, "name": contract["name"],
                                         "symbol": contract["symbol"], "line": contract["line"]}
                                        for source in sorted(included) for contract in members[source]["contracts"]]
         if snapshot and member["kind"] == "COBOL" and path in snapshot.paths:
-            includes = [edge["to"] for edge in member["outgoing"] if edge["type"] == "copybook"
-                        and edge["to"] in snapshot.paths]
+            includes = [source for source in included if source in snapshot.paths]
             complete_cobol_contracts(member, snapshot, includes, anchors)
         member["impact"] = reachable(path, upstream)
         claims = [claim for affected in [path, *member["impact"]] for claim in by_path[affected]]

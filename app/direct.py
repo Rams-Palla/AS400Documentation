@@ -26,6 +26,10 @@ class StructuredOutputError(DirectModelError):
     """The model returned invalid structured output."""
 
 
+class ModelInvocationTimeout(DirectModelError):
+    """An individual model invocation exceeded its wall-clock budget."""
+
+
 class InvocationResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: str
@@ -103,6 +107,8 @@ class DirectAgent:
         try:
             result = await run_role(self.role, payload, self.client, self.model,
                                     feedback_routing=feedback_routing, sources=sources)
+        except TimeoutError as exc:
+            raise ModelInvocationTimeout(f"{self.role} on deployment {self.model} exceeded the invocation timeout.") from exc
         except OutputValidationFailed as exc:
             raise StructuredOutputError(f"{self.role} on deployment {self.model}: {exc}") from exc
         except InvalidModelOutput as exc:

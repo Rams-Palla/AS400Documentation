@@ -12,6 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .completeness import coverage_ledger, supported_entries
 from .config import AGENT_RUNTIME, ROOT
 from .direct import ROLES, RUNTIME as DIRECT_RUNTIME, DirectAgent, DirectModelError, StructuredOutputError, direct_settings
 from .discovery import DDS, PROGRAMS, analysis_groups
@@ -77,6 +78,8 @@ class ManualDetail(Contract):
     diagnostics: list[str] = Field(default_factory=list)
     recovery: list[str] = Field(default_factory=list)
     maintenance_impact: list[str] = Field(default_factory=list)
+    transitions: list[DecisionBranch] = Field(default_factory=list)
+    lineage: list[str] = Field(default_factory=list)
 
 
 class SourceClaim(Claim):
@@ -292,7 +295,7 @@ def batches(items, limit):
         yield group
 
 
-async def remote_analysis(agent_id, contexts, cache=None, sources=None):
+async def remote_analysis(agent_id, contexts, cache=None, sources=None, *, lane_rate=None):
     settings = direct_settings()
     assets = blueprint(agent_id)
     lifecycle = assets[3]
@@ -303,7 +306,9 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None):
         outputs = await run_reviews(contexts, settings, assets, schema, totals, cache, sources)
         apply_cost(agent_id, totals)
         return outputs, totals, lifecycle["schema_version"]
-    rate = int(os.getenv("FOUNDRY_TPM_PER_LANE", "18000"))
+    rate = lane_rate if lane_rate is not None else int(os.getenv("FOUNDRY_TPM_PER_LANE", "18000"))
+    if rate < 1:
+        raise ValueError("Model token pacing must be positive.")
     remaining = 0.0
     outputs = []
     pending = deque()
@@ -324,8 +329,9 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None):
                 store, folder = cache
                 inputs = [agent_id, "direct", "provider-token-limits", settings, schema.model_json_schema(), payload]
                 if sources is not None:
-                    inputs += ["source-v1", sources.archive_sha256, assets]
+                    inputs += ["source-v1", sources.archive_sha256, sources.policy_signature, assets]
                     if agent_id == "A3":
+                        inputs.append("scoped-author-contract-v1")
                         inputs.extend(section_template(section) for section in context.sections)
                 fingerprint = digest(encode(inputs))
                 key = f"{folder}/{agent_id}/{fingerprint}.json"
@@ -345,11 +351,15 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None):
             except DirectModelError as exc:
                 if (isinstance(exc, StructuredOutputError) and sources is not None
                         and agent_id in {"A1", "A2"} and len(context.evidence) > 1):
-                    midpoint = len(context.evidence) // 2
-                    for suffix, spans in (("b", context.evidence[midpoint:]), ("a", context.evidence[:midpoint])):
+                    primary = [ref for ref in context.evidence if ref["path"] == context.scope]
+                    additional = [ref for ref in context.evidence if ref["path"] != context.scope]
+                    if len(primary) < 2:
+                        raise DirectModelError(f"Batch {batch_number}: {exc}") from exc
+                    midpoint = len(primary) // 2
+                    for suffix, spans in (("b", primary[midpoint:]), ("a", primary[:midpoint])):
                         hints = [hint for hint in context.static_hints
                                  if spans[0]["start"] <= hint["start"] <= spans[-1]["end"]]
-                        child = context.model_copy(update={"evidence": spans, "static_hints": hints})
+                        child = context.model_copy(update={"evidence": [*spans, *additional], "static_hints": hints})
                         pending.appendleft((f"{batch_number}{suffix}", child))
                     totals["split_batches"] = totals.get("split_batches", 0) + 1
                     record("agent.split_batches", 1, {"agent": agent_id}, kind="counter")
@@ -366,6 +376,10 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None):
                     continue
                 raise DirectModelError(f"Batch {batch_number}: {exc}") from exc
             remaining = request_started + 60 * (result.input_tokens + result.output_tokens) / rate
+            totals["requests"] += 1
+            totals["model"] = result.model
+            totals["input_tokens"] += result.input_tokens
+            totals["output_tokens"] += result.output_tokens
             value = schema.model_validate(result.data).model_dump()
             for name in ("claims", "gaps", "issues", "verdicts"):
                 if name in value:
@@ -374,6 +388,13 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None):
                 current = {item["id"] for item in context.evidence} | set(result.source_reads)
                 accepted = [entry for entry in value["claims"] if entry["section"] in context.sections
                             and entry["evidence"] and set(entry["evidence"]) <= current]
+                discarded_all = bool(value["claims"] and not accepted and agent_id == "A3" and context.evidence)
+                if discarded_all and not str(batch_number).endswith("r"):
+                    correction = "Return only assigned section IDs and cite exactly the supplied evidence identifiers."
+                    pending.appendleft((f"{batch_number}r", context.model_copy(update={
+                        "feedback": f"{context.feedback}\n{correction}".strip()})))
+                    totals["scope_retries"] = totals.get("scope_retries", 0) + 1
+                    continue
                 if sources is not None and agent_id in {"A1", "A2"}:
                     primary = {item["id"] for item in context.evidence if item["path"] == context.scope}
                     accepted = [entry for entry in accepted if primary.intersection(entry["evidence"])]
@@ -388,13 +409,9 @@ async def remote_analysis(agent_id, contexts, cache=None, sources=None):
                 if len(accepted) != len(value["claims"]):
                     value["gaps"].append("Excluded model output outside this invocation's assigned sections or evidence.")
                 value["claims"] = accepted
-            if cache:
+            if cache and not discarded_all:
                 store.put(key, encode(value))
             outputs.append(value)
-            totals["requests"] += 1
-            totals["model"] = result.model
-            totals["input_tokens"] += result.input_tokens
-            totals["output_tokens"] += result.output_tokens
     apply_cost(agent_id, totals)
     return outputs, totals, lifecycle["schema_version"]
 
@@ -453,7 +470,115 @@ def consolidated_context(discovery, prior, feedback, sections, facts, source_fir
                         gaps=[gap[:300] for gap in gaps[:30]])
 
 
-def documentation_batches(snapshot, sections, budget=13000, *, program_paths=(), sources=None, related=None):
+def source_support(discovery, sources, path, incoming=None, outgoing=None, *, limit=4500):
+    """Retrieve definitions and call sites at the originating or target line."""
+    if incoming is None or outgoing is None:
+        incoming, outgoing = source_relationships(discovery)
+    selected, hints, size = {}, [], 0
+    for edge, related, line in [
+        *((edge, edge["resolved"], 1) for edge in outgoing[path]),
+        *((edge, edge["path"], edge["start"]) for edge in incoming[path]),
+    ]:
+        if related == path or related not in sources.paths:
+            continue
+        ref = sources.read(related, line)
+        if "id" not in ref:
+            continue
+        cost = len(encode(ref))
+        if ref["id"] not in selected and size + cost > limit:
+            continue
+        if ref["id"] not in selected:
+            selected[ref["id"]] = ref
+            size += cost
+        hints.append({"path": edge["path"], "start": edge["start"], "category": edge["category"],
+                      "export_candidate": edge["resolved"], "support_id": ref["id"]})
+        if len(hints) >= 16:
+            break
+    return list(selected.values()), hints
+
+
+def source_relationships(discovery):
+    incoming, outgoing = defaultdict(list), defaultdict(list)
+    rank = {"copybook": 0, "program invocation": 1, "program call": 1, "file declaration": 2}
+    for edge in sorted(discovery["edges"], key=lambda row: rank.get(row["category"], 3)):
+        if edge.get("resolved"):
+            incoming[edge["resolved"]].append(edge)
+            outgoing[edge["path"]].append(edge)
+    return incoming, outgoing
+
+
+def program_contexts(snapshot, discovery, sources, sections, *, budget, paths=None):
+    program_sections = [section for section in ("programs", "rules") if section in sections]
+    incoming, outgoing = source_relationships(discovery)
+    by_path = defaultdict(list)
+    structural = defaultdict(set)
+    for fact in discovery["facts"]:
+        if fact["category"] in {"branch rule", "logic"}:
+            structural[fact["path"]].add(fact["start"])
+    for claim in snapshot.claims:
+        if claim["section"] not in {"programs", "rules", "interfaces", "security", "batch", "database"}:
+            continue
+        path = next((row["path"] for key in claim["evidence"] if (row := sources.resolve(key))), None)
+        if path:
+            by_path[path].append(claim)
+    for path in sorted(sources.index() if paths is None else paths):
+        if sources.paths[path]["kind"] not in PROGRAMS:
+            continue
+        support, hints = source_support(discovery, sources, path, incoming, outgoing)
+        for group in batches(sources.spans(path), budget):
+            allowed = {row["id"] for row in group}
+            findings = [{key: row[key] for key in ("section", "heading", "text", "evidence") if key in row}
+                        for row in by_path[path] if allowed.intersection(row["evidence"])][:12]
+            branch_lines = sorted(line for line in structural[path] if group[0]["start"] <= line <= group[-1]["end"])
+            yield AgentContext(evidence=[*group, *support], claims=findings, feedback=snapshot.feedback,
+                               sections=program_sections, static_hints=[*hints, {"path": path, "candidate_lines": branch_lines}],
+                               scope=f"Member authoring: {path}, lines {group[0]['start']}–{group[-1]['end']}.")
+
+
+def application_context(section, claims, sources, feedback, *, budget):
+    """Use diverse executable evidence, then relevant boundary and operations evidence."""
+    evidence = {}
+    findings = []
+    paths = Counter()
+    cost = 0
+    eligible = {"programs", "rules", "interfaces", "batch", "screens", "security"}
+    ordered = sorted((row for row in claims if row["section"] in eligible),
+                     key=lambda row: (row["section"] != "programs", not row.get("feature")))
+    for claim in ordered:
+        detail = claim.get("detail") or {}
+        if detail.get("capability_type") == "technical" or detail.get("kind") == "data lineage":
+            continue
+        refs = [ref for key in claim["evidence"] if (ref := sources.resolve(key))]
+        main = next((ref for ref in refs if sources.paths[ref["path"]]["kind"] in PROGRAMS), None)
+        if not main or paths[main["path"]] >= 2:
+            continue
+        chosen = {row["evidence_id"] for row in detail.get("evidence_locations", []) if row["role"] == "direct"}
+        refs = [ref for ref in refs if ref["id"] in chosen][:3] or [main]
+        row = {key: claim.get(key) for key in ("heading", "feature", "text")}
+        row["candidate_section"] = claim["section"]
+        row["evidence"] = [ref["id"] for ref in refs]
+        row["text"] = row["text"][:450]
+        increment = len(encode(row)) + sum(len(encode(ref)) for ref in refs if ref["id"] not in evidence)
+        if cost + increment > budget * 4 // 5:
+            continue
+        findings.append(row)
+        evidence.update((ref["id"], ref) for ref in refs)
+        paths[main["path"]] += 1
+        cost += increment
+    for path in sources.index():
+        kind = sources.paths[path]["kind"]
+        if kind not in {"Operational notes", "CL"} and (kind not in PROGRAMS or paths[path]):
+            continue
+        span = sources.spans(path)[0]
+        increment = len(encode(span))
+        if span["id"] not in evidence and cost + increment <= budget:
+            evidence[span["id"]] = span
+            cost += increment
+    return AgentContext(evidence=list(evidence.values()), claims=findings, feedback=feedback, sections=[section],
+                        scope=f"Application synthesis: {section}. Reconcile candidate findings against source.")
+
+
+def documentation_batches(snapshot, sections, budget=13000, *, support_application=False):
     by_section = defaultdict(list)
     for claim in snapshot.claims:
         by_section[claim["section"]].append(claim)
@@ -467,45 +592,17 @@ def documentation_batches(snapshot, sections, budget=13000, *, program_paths=(),
         "architecture": [claim for section in architecture_sections for claim in by_section[section][:4]],
     }
     for section in sections:
-        claims = [*by_section[section], *supporting.get(section, [])]
+        claims = [*by_section[section], *(supporting.get(section, []) if support_application else ())]
         rows = [{"claim": claim, "evidence": [evidence[key] for key in claim["evidence"] if key in evidence]}
                 for claim in claims]
         if section in {"programs", "rules"}:
             rows.sort(key=lambda row: (row["claim"].get("feature") or "").casefold())
-        clusters = defaultdict(list)
-        if program_paths and section == "programs":
-            for row in rows:
-                path = next((ref["path"] for ref in row["evidence"] if ref["path"] in program_paths), "")
-                clusters[path].append(row)
-        else:
-            clusters[""] = rows
-        if sources and section == "programs":
-            for path in sorted(program_paths):
-                clusters.setdefault(path, [])
-        for path, cluster in (list(clusters.items()) or [("", [])]):
-            support = []
-            if sources and path:
-                own = sources.spans(path)
-                if own and len(encode(own)) <= 11000:
-                    support = list(own)
-                if path in (related or {}):
-                    for member in related[path][:4]:
-                        if member in sources.paths:
-                            support.extend(sources.spans(member)[:1])
-            for group in (list(batches(cluster, budget)) or [[]]):
-                references = {entry["id"]: entry for row in group for entry in row["evidence"]}
-                references.update((row["id"], row) for row in support)
-                if sources and path and not group and not support and path in sources.paths:
-                    for portion in batches(sources.spans(path), budget):
-                        yield AgentContext(evidence=portion, claims=[], feedback=snapshot.feedback, sections=[section],
-                                           scope=f"Application-level documentation for {TITLES[section]}. Primary member {path}.")
-                    continue
-                yield AgentContext(evidence=list(references.values()), claims=[row["claim"] for row in group],
+        for group in (list(batches(rows, budget)) or [[]]):
+            references = {entry["id"]: entry for row in group for entry in row["evidence"]}
+            yield AgentContext(evidence=list(references.values()), claims=[row["claim"] for row in group],
                                feedback=snapshot.feedback, sections=[section], gaps=snapshot.gaps[:5],
                                capabilities=capabilities if section in {"overview", "architecture", "programs", "rules"} else [],
-                               scope=f"Application-level documentation for {TITLES[section]}. "
-                                     + (f"Primary member {path}. " if path else "")
-                                     + "Write cohesive technical paragraphs. Group related findings by purpose.")
+                               scope=f"Application-level documentation for {TITLES[section]}. Group related findings by purpose.")
 
 
 def source_contexts(discovery, sources, feedback, sections, agent_id):
@@ -514,13 +611,15 @@ def source_contexts(discovery, sources, feedback, sections, agent_id):
     for fact in discovery["facts"]:
         if fact["category"] != "inventory":
             hints[fact["path"]].append(fact)
+    incoming, outgoing = source_relationships(discovery)
     for path in sources.index():
         if agent_id == "A1" and sources.paths[path]["kind"] in DDS:
             continue
-        for group in batches(sources.spans(path), 6400):
+        supplemental, provenance = source_support(discovery, sources, path, incoming, outgoing, limit=1800)
+        for group in batches(sources.spans(path), 8000):
             optional = [hint for hint in hints[path] if group[0]["start"] <= hint["start"] <= group[-1]["end"]][:6]
-            yield AgentContext(evidence=group, claims=[], feedback=feedback, sections=sections, scope=path,
-                               static_hints=optional, related_members=linked.get(path, [])[:8])
+            yield AgentContext(evidence=[*group, *supplemental], claims=[], feedback=feedback, sections=sections, scope=path,
+                               static_hints=[*optional, *provenance[:6]], related_members=linked.get(path, [])[:8])
 
 
 def contexts_for(agent_id, discovery, prior, feedback, sections, runtime=None, sources=None):
@@ -552,14 +651,20 @@ def contexts_for(agent_id, discovery, prior, feedback, sections, runtime=None, s
                 for item in [*output["claims"], *output.get("dependencies", [])]:
                     for key in item["evidence"]:
                         if key not in facts and (record := sources.resolve(key)):
-                            facts[key] = {k: v for k, v in record.items() if k != "source"}
+                            facts[key] = record
         snapshot = consolidated_context(discovery, prior, feedback, sections, facts, sources is not None,
                                         batched=runtime == "direct")
-        if runtime == "direct":
-            programs = {row["path"] for row in discovery["inventory"] if row["kind"] in PROGRAMS} if sources else ()
-            yield from documentation_batches(snapshot, sections, 13000 if sources is not None else 8000,
-                                             program_paths=programs, sources=sources,
-                                             related={item["primary"]: item["related"] for item in discovery.get("analysis_groups", [])})
+        if runtime == "direct" and sources is not None:
+            budget = semantic_context_budget()
+            if {"programs", "rules"}.intersection(sections):
+                yield from program_contexts(snapshot, discovery, sources, sections, budget=budget)
+            for section in ("overview", "architecture"):
+                if section in sections:
+                    yield application_context(section, snapshot.claims, sources, feedback, budget=budget)
+            remaining = [s for s in sections if s not in {"programs", "rules", "overview", "architecture"}]
+            yield from documentation_batches(snapshot, remaining, min(budget, 13000))
+        elif runtime == "direct":
+            yield from documentation_batches(snapshot, sections, 8000, support_application=True)
         else:
             yield snapshot
         return
@@ -569,8 +674,18 @@ def contexts_for(agent_id, discovery, prior, feedback, sections, runtime=None, s
             for key in entry["evidence"]:
                 if key not in facts and (record := sources.resolve(key)):
                     facts[key] = record
+        incoming, outgoing = source_relationships(discovery)
         for group, refs in review_batches(all_claims, facts):
-            yield AgentContext(evidence=refs, claims=group, feedback=feedback,
+            extra, hints = {}, []
+            for path in dict.fromkeys(ref["path"] for ref in refs):
+                related, links = source_support(discovery, sources, path, incoming, outgoing, limit=1100)
+                extra.update((ref["id"], ref) for ref in related)
+                hints.extend(links)
+                if len(extra) >= 4:
+                    break
+            all_refs = {ref["id"]: ref for ref in [*refs, *extra.values()]}
+            yield AgentContext(evidence=list(all_refs.values()), claims=group, feedback=feedback,
+                               static_hints=hints[:10],
                                sections=list(dict.fromkeys(c["section"] for c in group)))
     else:
         for group in batches(all_claims, 3400):
@@ -598,6 +713,92 @@ def collect_dependencies(outputs, sources):
     return list(edges.values())
 
 
+def semantic_context_budget():
+    budget = int(os.getenv("IBMI_SEMANTIC_CONTEXT_BYTES", "14000"))
+    if not 6400 <= budget <= 48000:
+        raise ValueError("IBMI_SEMANTIC_CONTEXT_BYTES must be between 6400 and 48000.")
+    return budget
+
+
+def add_metrics(totals, extra):
+    for key, value in extra.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            totals[key] = (totals.get(key) or 0) + value
+
+
+async def author_batches(groups, cache, sources):
+    workers = int(os.getenv("IBMI_AUTHOR_CONCURRENCY", "2"))
+    if workers not in {1, 2}:
+        raise ValueError("IBMI_AUTHOR_CONCURRENCY must be 1 or 2.")
+    if workers == 1:
+        return await remote_analysis("A3", groups, cache, sources)
+    contexts = iter(groups)
+    rate = int(os.getenv("FOUNDRY_TPM_PER_LANE", "18000")) // workers
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(remote_analysis("A3", contexts, cache, sources, lane_rate=rate)) for _ in range(workers)]
+    first, second = (task.result() for task in tasks)
+    combined = dict(first[1])
+    add_metrics(combined, second[1])
+    combined["concurrency"] = workers
+    return [*first[0], *second[0]], combined, first[2]
+
+
+def preserve_precise_analysis_rules(claims, prior, sources, sections):
+    if "rules" not in sections:
+        return []
+
+    def anchors(claim):
+        for location in (claim.get("detail") or {}).get("evidence_locations", []):
+            ident = location["evidence_id"]
+            start, end = location["start"], location["end"]
+            if (location["role"] == "direct" and ident in claim["evidence"] and end - start <= 3
+                    and (ref := sources.resolve(ident)) and ref["start"] <= start <= end <= ref["end"]):
+                for line in range(start, end + 1):
+                    yield ref["path"], line
+
+    represented = {point for row in claims if row["section"] == "rules" for point in anchors(row)}
+    supplemental = []
+    for result in prior:
+        for row in result["claims"]:
+            if row["section"] != "rules" or row.get("certainty") != "observed":
+                continue
+            points = set(anchors(row))
+            if not points or points <= represented:
+                continue
+            supplemental.append({key: value for key, value in row.items() if key != "id"})
+            represented.update(points)
+    return supplemental
+
+
+def program_synthesis(sources, claims, feedback, budget):
+    by_path = defaultdict(list)
+    for claim in claims:
+        if claim["section"] not in {"programs", "rules"}:
+            continue
+        for ref in (sources.resolve(key) for key in claim["evidence"]):
+            if ref and sources.paths[ref["path"]]["kind"] in PROGRAMS:
+                by_path[ref["path"]].append((ref["start"], claim))
+                break
+    for path, findings in sorted(by_path.items()):
+        chunks = list(batches(sources.spans(path), budget))
+        if len(chunks) < 2:
+            continue
+        rows = []
+        for group in chunks:
+            ids = {ref["id"] for ref in group}
+            selected = [row for _, row in sorted(findings, key=lambda item: item[0]) if ids.intersection(row["evidence"])]
+            for claim in selected[:4]:
+                refs = [ref for ref in group if ref["id"] in claim["evidence"]]
+                rows.append({"claim": {"heading": claim.get("heading"), "text": claim["text"][:450],
+                                       "evidence": [ref["id"] for ref in refs]}, "refs": refs})
+        for group in batches(rows, max(budget, 24000)):
+            references = {ref["id"]: ref for row in group for ref in row["refs"]}
+            yield AgentContext(evidence=list(references.values()), claims=[row["claim"] for row in group],
+                               feedback=feedback, sections=["programs"],
+                               scope=f"Cross-chunk program synthesis: {path}. Reconcile ordered blocks, branches, "
+                                     "common state, transactions and return paths. State which claims or ranges remain uncovered.")
+
+
 def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, section=None):
     started = time.monotonic()
     profile, _, _, lifecycle = blueprint(agent_id)
@@ -608,24 +809,53 @@ def run_agent(agent_id, discovery, prior, feedback, cache=None, sources=None, se
     contract = output_contract(agent_id, sources is not None)
     if AGENT_RUNTIME == "direct":
         groups = contexts_for(agent_id, discovery, prior, feedback, sections, AGENT_RUNTIME, sources)
+        synthesis_sections = [s for s in sections if s in {"overview", "architecture"}] if sources is not None and agent_id == "A3" else []
+        if synthesis_sections:
+            groups = (entry for entry in groups if not entry.scope.startswith("Application synthesis:"))
         first = next(groups, None)
-        if first is None:
+        if first is None and not synthesis_sections:
             first = AgentContext(evidence=[], claims=[], feedback=feedback, sections=sections,
                                  scope="No applicable source evidence or claims were discovered")
-        groups = chain((first,), groups)
-        outputs, totals, schema_version = asyncio.run(remote_analysis(agent_id, groups, cache, sources))
+        if first is None:
+            outputs = []
+        else:
+            contexts = chain((first,), groups)
+            if agent_id == "A3" and sources is not None and section is None:
+                try:
+                    outputs, totals, schema_version = asyncio.run(author_batches(contexts, cache, sources))
+                except ExceptionGroup as exc:
+                    if all(isinstance(error, DirectModelError) for error in exc.exceptions):
+                        raise exc.exceptions[0] from exc
+                    raise
+            else:
+                outputs, totals, schema_version = asyncio.run(remote_analysis(agent_id, contexts, cache, sources))
+        if agent_id == "A3" and sources is not None:
+            findings = [row for output in outputs for row in output["claims"]]
+            budget = semantic_context_budget()
+            followup = list(program_synthesis(sources, findings, feedback, budget)) if "programs" in sections else []
+            followup.extend(application_context(s, findings + [row for result in prior for row in result["claims"]],
+                                                sources, feedback, budget=max(24000, budget)) for s in synthesis_sections)
+            if followup:
+                revised, metrics, schema_version = asyncio.run(remote_analysis(agent_id, followup, cache, sources))
+                outputs.extend(revised)
+                totals["model"] = metrics["model"]
+                add_metrics(totals, metrics)
         key = "issues" if agent_id == "A4" else "claims"
         result = {k: [item for output in outputs for item in output[k]] for k in (key, "gaps")}
         if agent_id == "A3":
             fallback = local_author(discovery, prior, feedback, include_static=sources is None)
             if sources is not None:
+                supplemental = preserve_precise_analysis_rules(result["claims"], prior, sources, sections)
+                result["claims"].extend(supplemental)
+                totals["additional_review_candidates"] = len(supplemental)
                 for entry in fallback["claims"]:
                     entry.setdefault("certainty", "observed")
             covered = {(entry["section"], evidence) for entry in result["claims"] for evidence in entry["evidence"]
                        if entry["section"] in sections}
             result["claims"].extend(entry for entry in fallback["claims"]
                                     if entry["section"] in sections
-                                    and (sources is None or entry["section"] not in {"inventory", "programs", "rules"})
+                                    and (sources is None or entry["section"] not in {
+                                        "inventory", "programs", "rules", "overview", "architecture"})
                                     and any((entry["section"], evidence) not in covered for evidence in entry["evidence"]))
             result["gaps"].extend(fallback["gaps"])
         if agent_id == "A4":
@@ -757,3 +987,91 @@ def repair_qualified_claims(discovery, draft, review, cache, sources):
                         + [followup_verdicts[ident] for ident in accepted],
             "repair_metrics": {"attempted": len(contexts), "accepted": len(accepted),
                                "A3": rewrite_metrics, "A4": followup["metrics"]}}
+
+
+def recover_omissions(discovery, draft, review, cache, sources, analysis=()):
+    """Revisit uncovered program responsibilities and review each new candidate independently."""
+    budget = int(os.getenv("IBMI_OMISSION_REPAIR_REQUESTS", "16"))
+    if not 0 <= budget <= 100:
+        raise ValueError("IBMI_OMISSION_REPAIR_REQUESTS must be between 0 and 100.")
+    rounds = int(os.getenv("IBMI_OMISSION_REPAIR_ROUNDS", "2"))
+    if not 1 <= rounds <= 3:
+        raise ValueError("IBMI_OMISSION_REPAIR_ROUNDS must be between 1 and 3.")
+    original = review
+    repair_reports, targeted = [], set()
+    for remaining in range(rounds, 0, -1):
+        allowance = ceil(budget / remaining)
+        if not allowance:
+            break
+        updated, metrics = recover_omission_round(discovery, draft, review, cache, sources, analysis, allowance, targeted)
+        if not metrics:
+            break
+        review = updated
+        repair_reports.append(metrics)
+        budget -= metrics["contexts"]
+        if "status" in metrics:
+            break
+    if not repair_reports:
+        return original
+    return {**review, "omission_recovery": {"rounds": repair_reports,
+            "contexts": sum(row["contexts"] for row in repair_reports),
+            "proposed": sum(row.get("proposed", 0) for row in repair_reports),
+            "accepted": sum(row.get("accepted", 0) for row in repair_reports)}}
+
+
+def recover_omission_round(discovery, draft, review, cache, sources, analysis, budget, targeted):
+    initial = coverage_ledger(discovery, sources, supported_entries(draft, review))
+    ordered = sorted(initial, key=lambda row: (not row["critical_candidate"], bool(row["walkthrough_claims"]),
+                                              -len(row["unresolved_locations"]), row["path"]))
+    prior = defaultdict(list)
+    for claim in [*draft["claims"], *(claim for result in analysis for claim in result["claims"])]:
+        if claim["section"] not in {"programs", "rules"}:
+            continue
+        for path in {ref["path"] for key in claim["evidence"] if (ref := sources.resolve(key))}:
+            prior[path].append(claim)
+    contexts = []
+    for row in ordered:
+        if len(contexts) >= budget:
+            break
+        if row["structurally_complete"] or row["path"] in targeted:
+            continue
+        path = row["path"]
+        remaining = row["unresolved_locations"]
+        required = {item["line"] for item in remaining}
+        spans = sorted(sources.spans(path), key=lambda span: not any(
+            span["start"] <= line <= span["end"] for line in required))
+        bounded = next(batches(spans, semantic_context_budget()), [])
+        if not bounded:
+            continue
+        support, hints = source_support(discovery, sources, path)
+        target_evidence = {ref["id"] for ref in bounded}
+        inputs = [item for item in prior[path] if target_evidence.intersection(item["evidence"])]
+        contexts.append(AgentContext(
+            evidence=[*bounded, *support], claims=inputs[:8], static_hints=hints, feedback="",
+            gaps=[*row["missing_responsibilities"], *(f"Inspect {item['responsibility']} at line {item['line']}."
+                   for item in remaining[:16])], sections=["programs", "rules"],
+            scope=f"Omission repair: {path}. Recover missing precise processing blocks and rules only. "
+                  "Earlier candidates may be incomplete or incorrect. Check the original evidence."))
+        targeted.add(path)
+    if not contexts:
+        return review, {}
+    metrics = {"contexts": len(contexts)}
+    try:
+        outputs, usage, _ = asyncio.run(remote_analysis("A3", contexts, cache, sources))
+        proposed = [{**row, "id": f"recovered-{number:05}"} for number, row in enumerate(
+            (candidate for output in outputs for candidate in output["claims"]), len(review.get("added_claims", [])) + 1)]
+        metrics.update(proposed=len(proposed), A3=usage)
+        if not proposed:
+            return review, metrics
+        followup = run_agent("A4", discovery, [{"claims": proposed}], "", cache, sources)
+    except DirectModelError as exc:
+        return review, {**metrics, "status": str(exc)}
+    combined = {**review, "added_claims": [*review.get("added_claims", []), *proposed],
+                "issues": [*review["issues"], *followup["issues"]], "verdicts": [*review["verdicts"], *followup["verdicts"]]}
+    retained = supported_entries(draft, combined)
+    final = coverage_ledger(discovery, sources, retained)
+    ids = {row["id"] for row in proposed}
+    metrics.update(A4=followup["metrics"], accepted=sum(row["id"] in ids for row in retained),
+                   complete_before=sum(row["structurally_complete"] for row in initial),
+                   complete_after=sum(row["structurally_complete"] for row in final))
+    return combined, metrics
