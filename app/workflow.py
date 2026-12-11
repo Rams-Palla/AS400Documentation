@@ -4,11 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from .agents import repair_qualified_claims, run_agent
+from .agents import blueprint, output_contract, repair_qualified_claims, run_agent
 from .assembly import assemble, package
 from .config import AGENT_RUNTIME, MODE
 from .direct import DirectModelError, direct_settings
 from .discovery import discover, unpack
+from .evidence_review import related, review_signature
 from .review import approval_ready, feedback_item, feedback_text
 from .rework import recommend
 from .source_evidence import SourceEvidence
@@ -197,20 +198,40 @@ def execute(store, task, agent=None):
         else:
             draft = get_input(store, run, "documentation")
             selected = run.get("documentation_rework")
-            if selected and selected.get("review_key"):
+            preceding = read_json(store, selected["review_key"]) if selected and selected.get("review_key") else None
+            direct_review = run_agent_runtime(run) == "direct"
+            if preceding and direct_review:
+                signature = review_signature(direct_settings(), blueprint("A4"),
+                                             output_contract("A4", sources is not None), sources)
+                if preceding["metrics"].get("review_signature") != signature:
+                    preceding = None
+            if preceding:
                 target = selected["section"]
                 changed = [entry for entry in draft["claims"] if entry["section"] == target]
-                result = run_agent("A4", discovery, [{**draft, "claims": changed}], feedback, cache, sources)
-                kept = {entry["id"] for entry in draft["claims"] if entry["section"] != target}
-                preceding = read_json(store, selected["review_key"])
+                review_scope = changed
+                if direct_review:
+                    previous_draft = read_json(store, selected["key"])
+                    replaced = [entry for entry in previous_draft["claims"] if entry["section"] == target]
+                    prior_repairs = preceding.get("repaired_claims", {})
+                    revised_context = [*changed, *replaced, *(prior_repairs[entry["id"]] for entry in replaced
+                                                               if entry["id"] in prior_repairs)]
+                    review_scope = [entry for entry in draft["claims"] if entry["section"] == target or
+                                    any(related(prior_repairs.get(entry["id"], entry), other) or related(entry, other)
+                                        for other in revised_context)]
+                result = run_agent("A4", discovery, [{**draft, "claims": review_scope}], feedback, cache, sources)
+                kept = {entry["id"] for entry in draft["claims"]} - {entry["id"] for entry in review_scope}
                 result["issues"] = [*(item for item in preceding["issues"] if item["claim_id"] in kept),
                                     *result["issues"]]
                 result["verdicts"] = [*(item for item in preceding.get("verdicts", []) if item["claim_id"] in kept),
                                       *result.get("verdicts", [])]
+                if direct_review:
+                    result["repaired_claims"] = {ident: value for ident, value in prior_repairs.items() if ident in kept}
+                    result["metrics"]["retained_verdicts"] = sum(
+                        item["claim_id"] in kept for item in preceding.get("verdicts", []))
                 result["gaps"] = list(dict.fromkeys([*preceding["gaps"], *result["gaps"]]))
             else:
                 result = run_agent("A4", discovery, [draft], feedback, cache, sources)
-                if sources is not None and run_agent_runtime(run) == "direct":
+                if sources is not None and direct_review:
                     result = repair_qualified_claims(discovery, draft, result, cache, sources)
         runtime = result["metrics"]
     elif phase == "assembly":

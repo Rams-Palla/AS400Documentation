@@ -241,10 +241,77 @@ def analysis_groups(inventory, edges):
     for edge in edges:
         if edge["resolved"] and edge["resolved"] != edge["path"] and edge["category"] != "build member":
             linked[edge["path"]].add(edge["resolved"])
+            if edge["category"] in {"program call", "program invocation"}:
+                linked[edge["resolved"]].add(edge["path"])
     eligible = PROGRAMS | DDS | {"Copybook", "Db2 SQL", "Binder", "Operational notes",
                                  "Operational script", "Interface sample"}
     return [{"primary": row["path"], "kind": row["kind"],
              "related": sorted(linked[row["path"]])} for row in inventory if row["kind"] in eligible]
+
+
+PROTOTYPE = re.compile(rf"\bDCL-PR\s+({NAME})\s+EXTPGM\(\s*['\"]({QUAL})", re.I)
+
+
+def included_program_calls(inventory, facts, files, metadata):
+    """Find executable free-form RPG calls through unambiguous local or included prototypes."""
+    members = defaultdict(list)
+    for item in inventory:
+        if item["kind"] == "Copybook":
+            members[item["member"].upper()].append(item)
+    includes = defaultdict(set)
+    for fact in facts:
+        if fact["category"] != "copybook":
+            continue
+        *qualifiers, member = re.split(r"[./,]", fact["target"])
+        matches = members[member]
+        if qualifiers:
+            matches = [row for row in matches if qualifiers[-1] in {
+                row["source_file"].upper(), row["library"].upper()}]
+        if len(matches) == 1:
+            includes[fact["path"]].add(matches[0]["path"])
+    known_sites = {(f["path"], f["start"], f["target"]) for f in facts if f["category"] == "program invocation"}
+    statements = {}
+
+    def source(path):
+        if path not in statements:
+            code, _, _ = decode(path, files[path], metadata.get(path.casefold(), {}))
+            statements[path] = [(n, row.split("//", 1)[0]) for n, row in enumerate(code.splitlines(), 1)
+                                if not row.lstrip().startswith(("//", "/*", "*"))]
+        return statements[path]
+
+    for item in inventory:
+        path = item["path"]
+        if not includes[path] or item["kind"] not in {"RPG", "RPGLE", "SQLRPGLE"}:
+            continue
+        seen = {path}
+        remaining = [path]
+        prototypes = defaultdict(set)
+        while remaining:
+            current = remaining.pop()
+            for line, code in source(current):
+                if match := PROTOTYPE.search(code):
+                    prototypes[match[1].upper()].add((match[2].upper(), current, line))
+            for included in includes[current] - seen:
+                seen.add(included)
+                remaining.append(included)
+        if not prototypes:
+            continue
+        call = re.compile(rf"\b({'|'.join(re.escape(name) for name in sorted(prototypes))})\s*\(", re.I)
+        for line, code in source(path):
+            if re.search(r"\b(?:DCL-PR|DCL-PI|END-PR|END-PI)\b", code, re.I):
+                continue
+            sanitized = re.sub(r"'(?:[^']|'')*'", " ", code)
+            for match in call.finditer(sanitized):
+                matches = prototypes[match[1].upper()]
+                if len(matches) != 1:
+                    continue
+                target, declaration, declaration_line = next(iter(matches))
+                if (path, line, target) in known_sites:
+                    continue
+                known_sites.add((path, line, target))
+                yield {"category": "program invocation", "path": path, "start": line, "end": line,
+                       "statement": f"Call through {match[1]} prototype", "target": target,
+                       "basis": "resolved prototype", "declaration": {"path": declaration, "line": declaration_line}}
 
 
 def discover(data):
@@ -254,6 +321,7 @@ def discover(data):
         rows = list(executor.map(lambda p: scan(p, files[p], metadata.get(p.casefold(), {})), sorted(files)))
     inventory = [row[0] for row in rows]
     facts = [fact for _, group in rows for fact in group]
+    facts.extend(included_program_calls(inventory, facts, files, metadata))
     by_name = defaultdict(list)
     known_hashes = {}
     for item in inventory:
@@ -275,6 +343,8 @@ def discover(data):
             candidates = [c for c in candidates if c["kind"] == "Copybook"]
         if category.startswith("SQL") or category == "logical file base":
             candidates = [c for c in candidates if c["kind"] in DDS | {"Db2 SQL"}]
+        if category in {"file declaration", "record I/O"}:
+            candidates = [c for c in candidates if c["kind"] in DDS | {"Db2 SQL"}]
         qualifier = re.split(r"[./,]", fact["target"])[:-1]
         if qualifier:
             matches = [c for c in candidates if qualifier[-1] in
@@ -284,7 +354,8 @@ def discover(data):
         fact["resolution"] = ("export candidate" if len(candidates) == 1 else
                               "ambiguous" if candidates else "unresolved")
         fact["resolved"] = candidates[0]["path"] if len(candidates) == 1 else ""
-        edges.append({k: fact[k] for k in ("id", "category", "path", "start", "target", "resolution", "resolved")})
+        edges.append({k: fact[k] for k in ("id", "category", "path", "start", "target", "resolution", "resolved", "declaration")
+                      if k in fact})
     gaps = [f"{item['path']}: {item['encoding']}" for item in inventory
             if not item["line_count"] and item["kind"] != "Data fixture"]
     gaps.extend(f"Manifest entry missing from export: {p}" for p in sorted(set(metadata) - {p.casefold() for p in files}))

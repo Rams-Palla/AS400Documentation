@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -14,11 +14,13 @@ from urllib.parse import urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from .agents import SECTIONS, section_template
-from .catalog import DATABASE_KINDS, declared_layouts, feature_index, language_layouts, related_claims
+from .catalog import (DATABASE_KINDS, add_display_positions, declared_layouts, feature_associations, feature_index,
+                      language_layouts, related_claims)
 from .config import AGENT_RUNTIME, MODE, ROOT
+from .developer import developer_index
 from .discovery import DDS, PROGRAMS
 from .maintenance import build_reference, compare_signatures
-from .manual import (evidence_status, inventory_status, quality_gates, reconcile_edges, redact_lines, redact_record,
+from .manual import (consolidate_risks, evidence_status, inventory_status, quality_gates, reconcile_edges, redact_lines, redact_record,
                      redact_text, risk_register, source_references, stable_id, verdicts_for)
 from .store import digest, encode
 
@@ -36,6 +38,7 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
     checked_lines = {}
     claims = []
     rejected = []
+    seen_assertions = set()
     gaps = list(dict.fromkeys(map(redact_text, discovery["gaps"] + author["gaps"] + review["gaps"])))
     for entry in author["claims"]:
         ident = entry["id"]
@@ -77,6 +80,11 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
             if clean.get(key):
                 clean[key] = redact_record(clean[key])
         clean["stable_id"] = stable_id("claim", entry["section"], clean["text"], *sorted(set(entry["evidence"])))
+        if clean["stable_id"] in seen_assertions:
+            rejected.append({"claim_id": ident, "reason": "Duplicate assertion in its owning section.",
+                             "evidence": valid_refs, "section": entry["section"]})
+            continue
+        seen_assertions.add(clean["stable_id"])
         clean["semantic_review"] = evidence_status(verdict, ident in blocked)
         clean["review_reason"] = redact_text(verdict["reason"]) if verdict else None
         claims.append(clean)
@@ -106,6 +114,19 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
         retained = {c["id"] for c in claims}
         reviewed_edges = [edge for edge in author.get("source_edges", []) if edge["claim_id"] in retained]
         edges = reconcile_edges(discovery, reviewed_edges, sources)
+    if sources is not None:
+        matched = {ident for edge in edges for ident in [edge.get("claim_id"), *edge.get("supporting_claims", [])] if ident}
+        rejected_sql = {edge["claim_id"] for edge in reviewed_edges
+                        if edge["category"] in {"SQL read", "SQL insert", "SQL update", "SQL delete"}
+                        and edge["claim_id"] not in matched}
+        for trace in traces:
+            if trace["claim_id"] in rejected_sql:
+                rejected.append({"claim_id": trace["claim_id"], "section": trace["section"],
+                                 "reason": "SQL operation or target could not be verified at a cited statement.",
+                                 "evidence": [{**ref, "line": ref["start"]} for ref in trace["evidence"]]})
+        claims = [row for row in claims if row["id"] not in rejected_sql]
+        traces = [row for row in traces if row["claim_id"] not in rejected_sql]
+        documented = {ref["path"] for row in traces if row["section"] != "inventory" for ref in row["evidence"]}
     inventory_status(files, scoped, analyzed, documented, edges, original)
     layouts = []
     if original is not None:
@@ -120,7 +141,20 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
                 layout_ids.add(item["id"])
                 item["related_claims"] = sorted(data_claims.get(path, ()))
                 layouts.append(item)
+        for item in layouts:
+            add_display_positions(item)
+    claim_lookup = {claim["id"]: claim for claim in claims}
+    for trace in traces:
+        detail = claim_lookup[trace["claim_id"]].get("detail") or {}
+        for ref in trace["evidence"]:
+            ref["locations"] = [location for location in detail.get("evidence_locations", [])
+                                if location["evidence_id"] == ref["id"] and
+                                ref["start"] <= location["start"] <= location["end"] <= ref["end"]]
+            roles = {location["role"] for location in ref["locations"]}
+            ref["evidence_role"] = ", ".join(sorted(roles)) if roles else (
+                "declaration" if trace["section"] in {"inventory", "structures"} else "cited range")
     features = feature_index(claims)
+    associations = feature_associations(features, traces, files, claims)
     if any(row["name"] == "Functionality unresolved" for row in features):
         gaps.append("Some functional descriptions could not be assigned to a verified business feature.")
     coverage = round(100 * len(documented & scoped) / len(scoped), 1) if scoped else 0
@@ -149,6 +183,9 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
                                     "documented": len(comparable & documented)}
     summary["relationship_provenance"] = dict(Counter(edge.get("provenance", "deterministic discovery") for edge in edges))
     summary["review_repairs"] = review.get("repair_metrics", {})
+    summary["rejected_candidate_dispositions"] = dict(Counter(
+        "duplicate" if row["reason"].startswith("Duplicate assertion") else "evidence or review"
+        for row in rejected))
     summary.update(functional_features=sum(row["name"] != "Functionality unresolved" for row in features),
                    record_layouts=len(layouts), declared_fields=sum(len(record["fields"]) for record in layouts))
     if sources is not None:
@@ -167,25 +204,54 @@ def assemble(project, discovery, author, review, sources=None, snapshot=None, *,
                    or key == "structures" and bool(layouts)
                    or key == "database" and any(row["kind"] in DATABASE_KINDS for row in layouts))
         sections.append({**section, "status": "available" if selected or derived else "insufficient evidence",
+                         "evidence_state": "available" if selected or derived else (
+                             "not found in supplied source" if key == "screens" and not any(
+                                 row["kind"] == "Display file" for row in files.values()) else "insufficient evidence"),
                          "claims": selected, "reason": "" if selected or derived else
                          "The approved export and verified analysis do not establish this subject."})
     doc = {"schema": "1.0", "application": project["name"], "source_sha256": discovery["archive_sha256"],
             "sections": sections, "inventory": list(files.values()), "edges": edges,
             "traceability": traces, "quality": summary, "review_issues": issues, "gaps": gaps,
-            "features": features, "record_layouts": layouts, "provenance": provenance}
+            "features": features, "feature_associations": associations, "record_layouts": layouts, "provenance": provenance}
     doc["data_access"], doc["field_usage"], doc["screen_formats"] = source_references(doc, original)
     doc["risk_register"] = risk_register(doc, rejected, provenance)
+    doc["risk_groups"] = consolidate_risks(doc["risk_register"], features)
+    summary["risk_groups"] = len(doc["risk_groups"])
     doc["rules"] = {}
     by_claim = {row["claim_id"]: row for row in traces}
     for claim in claims:
         if claim["section"] == "rules":
-            ident = stable_id("rule", claim.get("feature"), claim.get("heading"), claim["text"])
+            direct = [(ref["path"], loc["start"], loc["end"]) for ref in by_claim[claim["id"]]["evidence"]
+                      for loc in ref["locations"] if loc["role"] == "direct"]
+            ident = stable_id("rule", claim.get("feature"), claim.get("heading"),
+                              *sorted(set(direct)) if direct else [claim["text"]])
             claim["rule_id"] = ident
             row = doc["rules"].setdefault(ident, {"id": ident, "heading": claim.get("heading"), "claim_ids": [],
                                                   "implementations": [], "classification": (claim.get("detail") or {}).get("kind")})
             row["claim_ids"].append(claim["id"])
             row["implementations"] = sorted(set(row["implementations"]) |
                                             {ref["path"] for ref in by_claim[claim["id"]]["evidence"]})
+    model = doc["developer_maintenance"] = developer_index(doc, original)
+    focus = defaultdict(set)
+    for site in model["troubleshooting"]:
+        for ident in [*site["rules"], *site["programs"]]:
+            focus[ident, site["path"]].add(site["result_line"])
+    for trace in traces:
+        for ref in trace["evidence"]:
+            lines = focus[trace["claim_id"], ref["path"]]
+            direct = {loc["start"] for loc in ref["locations"] if loc["role"] == "direct"}
+            ref["precise_lines"] = sorted(direct | {line for line in lines if ref["start"] <= line <= ref["end"]})
+            if not ref["locations"] and ref["precise_lines"]:
+                ref["evidence_role"] = "Direct branch evidence"
+    summary["gates"]["documentation_coverage"] = {
+        "status": "PASS" if coverage >= 95 else "FAIL" if scoped else "NOT APPLICABLE",
+        "numerator": len(documented & scoped), "denominator": len(scoped), "target": .95,
+        "method": "Eligible members cited by retained non-inventory findings. Critical program coverage also requires review.",
+    }
+    summary["gates"]["blocking_findings"] = {
+        "status": "FAIL" if blocked else "PASS", "numerator": len(blocked), "denominator": None, "target": 0,
+        "method": "Candidate assertions blocked by evidence review. Independent release-defect triage is separate.",
+    }
     return doc
 
 
@@ -208,7 +274,7 @@ article h3,article h4{margin:0 0 .4rem}details{margin:.75rem 0}summary{cursor:po
 """
 JS = """
 const field = document.querySelector('#query');
-field.addEventListener('input', () => {
+field?.addEventListener('input', () => {
   const search = field.value.toLowerCase().trim();
   for (const item of document.querySelectorAll('[data-search]')) {
     const content = item.textContent + ' ' + (item.dataset.keywords ?? '');
@@ -222,14 +288,35 @@ field.addEventListener('input', () => {
     if (search && visibleField) details.open = true;
   }
 });
+for (const panel of document.querySelectorAll('[data-limit-check]')) {
+  panel.addEventListener('input', () => {
+    const inputs = [...panel.querySelectorAll('input')];
+    const output = panel.querySelector('output');
+    if (inputs.some(input => !input.value.trim() || !Number.isFinite(input.valueAsNumber))) {
+      output.textContent = 'Enter all example values.';
+      return;
+    }
+    const values = inputs.map(input => input.valueAsNumber);
+    const limit = values.pop();
+    const sum = values.reduce((total, value) => total + value, 0);
+    const matched = panel.dataset.limitCheck === '>' ? sum > limit : sum >= limit;
+    output.textContent = `Sum ${sum}. Condition ${matched ? 'met' : 'not met'}.`;
+  });
+}
+function clearSearch() {
+  if (!field?.value) return;
+  field.value = '';
+  field.dispatchEvent(new Event('input'));
+}
+
+window.addEventListener('hashchange', clearSearch);
 document.addEventListener('click', event => {
   const link = event.target.closest('a[href^="#"]');
-  if (!link) return;
+  if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  clearSearch();
   const target = document.getElementById(link.hash.slice(1));
-  if (target?.hidden) {
-    field.value = '';
-    field.dispatchEvent(new Event('input'));
-  }
+  const details = target?.closest('details');
+  if (details) details.open = true;
 });
 """
 
@@ -313,7 +400,77 @@ def reference_page(title, body):
             f'<h1>{esc(title)}</h1>{body}</main></body></html>')
 
 
-def render_maintenance(members, runbook, excerpts, sections, interface_findings, provenance):
+def program_walkthrough(path, model, scenarios, sections, claim_titles, source, member_link):
+    program = model["programs"].get(path)
+    if not program:
+        return ""
+    entries = table(["Evidence", "Area", "Behavior"], (
+        [source(path, item["line"]), sections[item["section"]],
+         Link(f'../index.html#claim-{item["id"]}', claim_titles[item["id"]])] for item in program["entries"]))
+    calls = table(["Call", "Target", "Condition at call site", "Evidence"], (
+                  [edge["target"], member_link(edge["resolved"]), edge.get("condition") or "See surrounding flow",
+                  source(path, edge["start"])] for edge in program["calls"]))
+    data = table(["Operation", "Object", "Evidence"], ([row["operation"], row["target"], source(path, row["line"])]
+                 for row in program["data"]))
+    sites = table(["Operation", "Evidence"], ([row["operation"], source(path, row["line"])]
+                  for row in program["transaction_sites"]))
+    counters = ""
+    if program.get("counter_sites"):
+        counters = '<h3>Counter updates</h3>' + table(["Counter", "Increment", "Condition on the same line", "Source"], (
+            [row["name"], row["amount"], row["condition"] or "See surrounding control flow", source(path, row["line"])]
+            for row in program["counter_sites"]))
+    outcomes = [Link(f'troubleshooting.html#{ident}', scenarios[ident]["code"]).html() for ident in program["outcomes"]]
+    narrative = entries if program["entries"] else '<p>No authored walkthrough is available for this member.</p>'
+    codes = " · ".join(outcomes) or "No literal branch outcomes extracted."
+    return (f'<h2>Program walkthrough</h2>{narrative}<h3>Calls and data effects</h3>{calls}{data}'
+            f'<h3>Transaction sites</h3>{sites}{counters}<h3>Observed result codes</h3><p>{codes}</p>')
+
+
+def render_scenarios(model, claim_titles, source, member_link):
+    scenarios = []
+    for site in model["troubleshooting"]:
+        path, line = site["path"], site["line"]
+        program = model["programs"][path]
+        related = "".join("<li>" + Link(f"../index.html#claim-{ident}", claim_titles[ident]).html() + "</li>"
+                          for ident in [*site["rules"], *site["programs"]])
+        note_links = " · ".join(Link(f"../index.html#claim-{ident}", claim_titles[ident]).html()
+                                for ident in site.get("related_notes", []))
+        notes_html = f"<p>Operational notes for this result {note_links}</p>" if note_links else ""
+        callers = table(["Caller", "Call site"], ([member_link(row["path"]), source(row["path"], row["start"])]
+                        for row in program["callers"]))
+        effects = table(["Operation", "Object", "Source"], ([row["operation"], row["target"], source(path, row["line"])]
+                        for row in program["data"]))
+        site_link = source(path, line)
+        site_html = site_link.html() if isinstance(site_link, Link) else esc(site_link)
+        guidance = ""
+        for key, label in (("diagnostics", "Diagnostic checks"), ("recovery", "Recovery considerations"),
+                           ("maintenance_impact", "Maintenance impact")):
+            if items := site.get("guidance", {}).get(key):
+                listed = "".join(f"<li>{esc(item)}</li>" for item in items)
+                guidance += f"<h3>{label}</h3><ul>{listed}</ul>"
+        if not guidance:
+            guidance = "<p>Case-specific diagnostics or recovery require source or operations confirmation.</p>"
+        calculator = ""
+        if check := site["calculator"]:
+            names = [*check["inputs"], check["limit"]]
+            fields = "".join(f'<label>{esc(name)} <input type="number" step="any" inputmode="decimal"></label> '
+                             for name in names)
+            calculator = (f'<details><summary>Illustrative calculation</summary>'
+                          '<p>Use example values to evaluate this one condition.</p>'
+                          f'<div data-limit-check="{esc(check["operator"])}">{fields}'
+                          '<output aria-live="polite"></output></div></details>')
+        scenarios.append(f'<article id="{site["id"]}" data-search><h2>{esc(site["code"])}</h2>'
+                         f'<p>{esc(", ".join(site["features"]) or "Business function requires confirmation")}</p>'
+                         f'<p>Source behavior {esc(site.get("disposition", "branch"))}</p>'
+                         f'<p>Condition <code>{esc(site["condition"])}</code></p>'
+                         f'<p>{member_link(path).html()} · {site_html}</p>'
+                         f'<h3>Evidence-linked rules and program explanations</h3><ul>{related}</ul>{notes_html}'
+                         f'<h3>Source-resolved callers</h3>{callers}<h3>Data access in this member</h3>{effects}'
+                         + guidance + calculator + '</article>')
+    return "".join(scenarios) or "<p>No literal branch results found in the supplied sources.</p>"
+
+
+def render_maintenance(members, runbook, excerpts, sections, interface_findings, provenance, model, claim_titles):
     def source(path, line):
         return Link(f"../{source_asset(path)}#L{line}", f"{path}:{line}") if line in excerpts.get(path, {}) else line
 
@@ -325,6 +482,7 @@ def render_maintenance(members, runbook, excerpts, sections, interface_findings,
                 '<input id="query" type="search">' + body + '<script src="../search.js" defer></script>')
 
     assets = {}
+    scenarios = {site["id"]: site for site in model["troubleshooting"]}
     objects = table(["Library", "Object or member", "Kind", "Source file"],
                     ([row["library"] or "Unspecified", member_link(path), row["kind"], row["source_file"]]
                      for path, row in sorted(members.items())))
@@ -346,7 +504,9 @@ def render_maintenance(members, runbook, excerpts, sections, interface_findings,
             contract_index.append([Link(f'{member["id"]}.html#{anchor}', contract["name"]), contract["kind"], member_link(path)])
             params = table(["Parameter", "Declared type and length", "Passing", "Direction", "Declaration"],
                            ([p["name"], p["type"] or "Unresolved", p["passing"] or "Unresolved",
-                             p["direction"] or "Unresolved", source(path, p["line"])] for p in contract["parameters"]))
+                             p["direction"] or "Unresolved", source(p.get("declaration_path", path),
+                                                                    p.get("declaration_line", p["line"]))]
+                            for p in contract["parameters"]))
             result = esc(contract["returns"] or "Unspecified")
             interfaces.append(f'<h3 id="{anchor}">{esc(contract["name"])} · {esc(contract["kind"])}</h3>'
                               f'<p>Return declaration: {result}. Consult linked analysis for status and error behavior.</p>{params}')
@@ -371,14 +531,20 @@ def render_maintenance(members, runbook, excerpts, sections, interface_findings,
                          f'{esc(sections[row["section"]])}</li>' for row in member["claims"] if row["section"] != "inventory")
         layouts = " · ".join(Link(f"../index.html#structures-{ident}", "Record layout").html() for ident in member["layouts"])
         source_page = Link(f"../{source_asset(path)}", "Source excerpts").html() if excerpts.get(path) else ""
+        imported = " · ".join(Link(f'{members[row["path"]]["id"]}.html#contract-{row["symbol"]}', row["name"]).html()
+                              for row in member.get("included_contracts", []))
+        walkthrough = program_walkthrough(path, model, scenarios, sections, claim_titles, source, member_link)
         body = (f'<p>{esc(member["kind"])} · {esc(member["library"] or "Library unspecified")}</p>'
-                f'<p class="links">{source_page} {layouts} {analysis}</p>'
+                f'<p class="links">{source_page} {layouts} {analysis}</p>{walkthrough}'
                 f'<h2>Declarations</h2>{declarations}<h2>Interface contracts</h2>{"".join(interfaces) or "<p>No signature identified.</p>"}'
+                f'<p>Included interface declarations {imported}</p>'
                 f'<h2>Change impact</h2><p>Export-resolved relationships. The lists show potential consumers. Confirm runtime bindings before changing production.</p>'
                 f'<h3>Who uses this</h3>{incoming}<h3>What it uses</h3>{outgoing}'
                 f'<h3>Transitive dependents</h3><ul>{impact}</ul><h3>Job and batch candidates</h3><ul>{jobs}</ul>'
                 f'<p>Related business functionality: {features}.</p><h3>Related documentation</h3><ul>{claims}</ul>')
         assets[object_page(member)] = reference_page(path, body)
+    assets["maintenance/troubleshooting.html"] = reference_page("Troubleshoot by symptom or result code",
+        search(render_scenarios(model, claim_titles, source, member_link)))
     assets["maintenance/interfaces.html"] = reference_page("Interface contracts", search(
         '<p>Source-declared RPG, CL, and COBOL signatures. File, message, and integration relationships appear on each object page.</p>'
         + table(["Entry point", "Contract type", "Object or member"], contract_index)
@@ -388,7 +554,7 @@ def render_maintenance(members, runbook, excerpts, sections, interface_findings,
         + table(["Member", "Directive", "Message IDs", "Source"],
                 ([member_link(row["path"]), row["operation"], ", ".join(row["messages"]), source(row["path"], row["line"])]
                  for row in runbook if row["area"] == "Messages and error handling"))
-        + '<h2>Signature findings</h2><p>Simple CL program calls compared by argument count. Dynamic and ambiguous calls require review.</p>'
+        + '<h2>Signature findings</h2><p>Recognized CL and RPG calls compared by argument count. Native compatibility requires runtime verification.</p>'
         + table(["Caller", "Call site", "Callee declaration", "Arguments supplied", "Parameters declared", "Status"],
                 ([member_link(row["caller"]), source(row["caller"], row["line"]),
                   source(row["callee"], row["declaration_line"]), row["supplied"], row["declared"], row["status"]]
@@ -414,7 +580,19 @@ def render_maintenance(members, runbook, excerpts, sections, interface_findings,
         '<dt>SME</dt><dd>Subject matter expert</dd></dl>'
         '<h2>Revision</h2>' + table(["Run", "Revision", "Source", "SME status at assembly"],
             [[provenance.get("run_id"), provenance.get("revision"), provenance.get("source_name"), provenance.get("sme_status")]]) +
-        '<h2>Source-backed operational reference</h2>' + operations)
+        '<h2>Source-backed operational reference</h2>' + operations
+        + '<h2>Procedures from supplied operational notes</h2>'
+        + table(["Source", "Instruction"], ([source(row["path"], row["line"]), row["instruction"]]
+                                          for row in model["operations_notes"]))
+        + '<h2>Supplied reconciliation queries</h2>'
+        + table(["Export member", "SELECT source"], ([member_link(row["path"]), source(row["path"], row["line"])]
+                                                   for row in model["reconciliation_queries"]))
+        + '<h2>Recovery decision guide</h2>' + table(["Situation", "Checks before recovery"], [
+            ("Rejected input or duplicate request", "Inspect recorded status and any receipt. Check the supplied procedure for corrections and identifier reuse."),
+            ("Business validation or version conflict", "Trace the result code, verify current state and resolve the failed precondition before resubmission."),
+            ("Fatal SQL failure or interruption", "Check the IBM i job log, exception path, last committed checkpoint, and outstanding work before restarting."),
+            ("Missing output or inconsistent totals", "Compare source and target records using the approved reconciliation procedure. Check job and spool output."),
+        ]) + '<p><a href="troubleshooting.html">Browse application result codes</a></p>')
     return {name: data.encode() for name, data in assets.items()}
 
 
@@ -435,6 +613,20 @@ def render_page(doc, doxygen, graph_names):
     claim_title = {row["id"]: row.get("heading") or titles[row["section"]]
                    for section in doc["sections"] for row in section["claims"]}
     excerpts = doc.get("_excerpts", {})
+    associations = doc.get("feature_associations", [])
+    model = doc.get("developer_maintenance", {})
+    by_claim = {}
+    feature_names = {ident: row["name"] for row in doc["features"] for ident in row["units"] + row["rules"]}
+    for association in associations:
+        program, rule = association["program"], association["rule"]
+        by_claim.setdefault(program, []).append((rule, association["source"]))
+        by_claim.setdefault(rule, []).append((program, association["source"]))
+
+    def shared_source(ref):
+        start, end = ref["start"], ref["end"]
+        label = f'{ref["path"]}:{start}–{end}' if start != end else f'{ref["path"]}:{start}'
+        link = source_link(ref["path"], start, excerpts)
+        return Link(link.href, label) if link else label
 
     def member_link(path):
         return Link("#" + members[path], path) if path in members else path
@@ -451,8 +643,8 @@ def render_page(doc, doxygen, graph_names):
         evidence = " · ".join(Link(f'#trace-{claim_id}-{ref["id"]}',
                                    f'{ref["path"]}:{ref["start"]}–{ref["end"]} ({ref["id"]})').html()
                                for ref in refs)
-        source = [source_link(path, line, excerpts) for path, line in
-                  dict.fromkeys((ref["path"], ref["start"]) for ref in refs)]
+        source = [source_link(path, line, excerpts) for path, line in dict.fromkeys(
+            (ref["path"], line) for ref in refs for line in ref.get("precise_lines") or [ref["start"]])]
         implementations = " · ".join(link.html() for link in source if link)
         certainty = claim.get("certainty")
         qualifier = f'<small>{esc(certainty.capitalize())}.</small> ' if certainty in {"inferred", "unresolved"} else ""
@@ -479,8 +671,19 @@ def render_page(doc, doxygen, graph_names):
             verdict = claim.get("semantic_review", "not validated")
             reason = f' {esc(claim.get("review_reason") or "")}' if verdict == "qualified" else ""
             status = f'<small>Source review: {esc(verdict)}.{reason}</small>'
+            cross_refs = ""
+            if claim_id in by_claim:
+                rows = []
+                for counterpart, shared in by_claim[claim_id]:
+                    entry = Link(f"#claim-{counterpart}", claim_title[counterpart]).html()
+                    evidence_links = [shared_source(ref) for ref in shared]
+                    evidence_html = " · ".join(link.html() if isinstance(link, Link) else esc(link)
+                                               for link in evidence_links)
+                    rows.append(f'<li>{entry} <small>{evidence_html}</small></li>')
+                label = "Related programs" if claim["section"] == "rules" else "Related business rules"
+                cross_refs = f'<h5>{label}</h5><ul>{"".join(rows)}</ul>'
             return (f'<article id="claim-{esc(claim_id)}" data-search data-keywords="{esc(claim.get("feature") or "")}">{title}'
-                    f'<p>{qualifier}{esc(claim["text"])}</p>{details}{status}{citation}</article>')
+                    f'<p>{qualifier}{esc(claim["text"])}</p>{details}{status}{citation}{cross_refs}</article>')
         return f'<li id="claim-{esc(claim_id)}" data-search>{qualifier}{esc(claim["text"])}{citation}</li>'
 
     def feature_groups(key, claims):
@@ -509,8 +712,9 @@ def render_page(doc, doxygen, graph_names):
         for item in layouts:
             linked = source_link(item["path"], item["line"], excerpts) or member_link(item["path"])
             location = linked.html() if isinstance(linked, Link) else esc(linked)
-            fields = table(["Field", "Native type", "Declared size", "Scale", "Attributes or inheritance", "Source"],
+            fields = table(["Field", "Native type", "Declared size", "Scale", "Position", "Attributes or inheritance", "Source"],
                            ([col["name"], col["type"] or "Unresolved", col["size"] or "—", col["scale"] or "—",
+                             "–".join(map(str, col.get("character_positions") or col.get("position") or [])) or "—",
                              col.get("attributes") or col.get("inherited_from") or col.get("direction") or "Unspecified",
                              source_link(item["path"], col["line"], excerpts) or col["line"]]
                             for col in item["fields"])) if item["fields"] else (
@@ -533,7 +737,7 @@ def render_page(doc, doxygen, graph_names):
             return ""
         def node_link(node):
             if node.get("layout"):
-                return Link('#database-' + node["layout"], node["member"])
+                return Link('#structures-' + node["layout"], node["member"])
             return member_link(node["path"])
 
         unresolved = graph["unresolved"]
@@ -551,59 +755,144 @@ def render_page(doc, doxygen, graph_names):
         claims = [claim_html(claim) for claim in section["claims"]]
         body = "<ul>" + "".join(claims) + "</ul>" if claims else ""
         if key == "overview":
-            capabilities = [feature for feature in doc["features"] if feature["name"] != "Functionality unresolved"]
+            capabilities = [feature for feature in doc["features"] if feature["name"] != "Functionality unresolved"
+                            and feature.get("kind", "business") == "business"]
             body += '<h3>Business capabilities</h3>' + table(["Capability", "Programs", "Rules"], (
                 [feature["name"], Link(f'#programs-{feature["id"]}', len(feature["units"])) if feature["units"] else "Unresolved",
                  Link(f'#rules-{feature["id"]}', len(feature["rules"])) if feature["rules"] else "Unresolved"]
                 for feature in capabilities))
+            body += ('<h3 id="business-function-source">Troubleshoot by business function</h3>'
+                     '<p><a href="maintenance/troubleshooting.html">Troubleshoot by symptom or result code</a></p>')
+            lifecycles = []
+            for lifecycle in model.get("lifecycle_views", []):
+                blocks = [block for block in lifecycle["blocks"] if block["steps"] or block["branches"]]
+                if not blocks:
+                    continue
+                lifecycles.append(f'<details><summary data-search>{esc(lifecycle["name"])}</summary>'
+                                  + table(["Functional block", "Processing", "Decisions"], (
+                                      [Link(f'#claim-{block["claim_id"]}', claim_title[block["claim_id"]]),
+                                       " → ".join(block["steps"]),
+                                       " · ".join(f'{branch["condition"]}: {branch["action"]}'
+                                                  + (f' → {branch["outcome"]}' if branch.get("outcome") else "")
+                                                  for branch in block["branches"])]
+                                      for block in blocks)) + '</details>')
+            if lifecycles:
+                body += '<h3>Business lifecycle and processing blocks</h3>' + "".join(lifecycles)
+            if "_maintenance" in doc:
+                capability_details = []
+                for row in model.get("capabilities", []):
+                    if not row["programs"] or row["name"] == "Functionality unresolved":
+                        continue
+                    linked_programs = " · ".join(Link(object_page(doc["_maintenance"][path]), path).html()
+                                                 for path in row["programs"])
+                    linked_data = " · ".join(member_link(path).html() for path in row["data"] if path in members)
+                    capability_details.append(f'<details><summary data-search>{esc(row["name"])}</summary>'
+                                              f'<p>Programs {linked_programs}</p>'
+                                              f'<p>Data accessed by these programs {linked_data or "No resolved object"}</p></details>')
+                if capability_details:
+                    body += '<h3>Capability maintenance reference</h3>' + "".join(capability_details)
+            if associations:
+                body += ('<p>These relationships have reviewed functional context and matching direct evidence.</p>'
+                         + table(["Business function", "Rule", "Program", "Shared source"], (
+                             [feature_names[row["rule"]], Link(f'#claim-{row["rule"]}', claim_title[row["rule"]]),
+                              Link(f'#claim-{row["program"]}', claim_title[row["program"]]), shared_source(row["source"][0])]
+                             for row in associations)))
             body += '<p>Production scope, deployment topology, and runtime capabilities require SME confirmation.</p>'
         if key in {"programs", "rules"}:
             body = feature_groups(key, {claim["id"]: claim for claim in section["claims"]})
-        if key in {"structures", "database"}:
+        if key == "programs" and "_maintenance" in doc:
+            body = "<h3>Program walkthroughs</h3>" + table(["Program", "Documented processing entries"], (
+                [Link(object_page(doc["_maintenance"][path]), path), len(program["entries"])]
+                for path, program in model.get("programs", {}).items())) + body
+        if key == "structures":
             body = layout_details(key) + body
         if key == "structures":
-            body += '<h3>Field usage and lineage</h3>' + table(["Field", "Origin", "Consumer", "Operation", "Destination"],
+            body += '<h3>Field usage and lineage</h3>' + table(["Field", "Declaration", "Source operation", "Flow", "Inputs", "Destination"],
                 ([row["field"], source_link(row["origin"], row["declaration_line"], excerpts) or row["origin"],
                   source_link(row["program"], row["line"], excerpts) or row["program"],
-                  row["flow"], row["destination"] or "Unresolved"] for row in doc.get("field_usage", [])))
+                  row["flow"], ", ".join(row.get("input_variables", [])), row["destination"] or "Unresolved"]
+                 for row in doc.get("field_usage", [])))
         if key == "database":
+            er = model.get("database", {"entities": [], "relationships": []})
+            entities = {row["id"]: row for row in er["entities"]}
+            body = ('<h3>Logical entities and keys</h3>'
+                    + table(["Entity", "Record format", "Keys", "Declared DDS unique access path"], (
+                        [Link(f'#structures-{row["id"]}', row["label"]), row["format"],
+                         ", ".join(key["name"] for key in row["keys"]),
+                         source_link(row["path"], row["unique_access_path_line"], excerpts)
+                         if row["unique_access_path_line"] else "Unspecified"] for row in entities.values()))
+                    + '<h3>Logical relationships</h3>'
+                    + ('<p><a href="logical-data.svg">Open logical data model</a></p>' if "logical-data" in graph_names else "")
+                    + table(["Entity", "Fields", "Related entity", "Fields", "Basis", "Cardinality", "Source"], (
+                        [entities[row["source"]]["label"], row["fields"] or "Unresolved", entities[row["target"]]["label"],
+                         row["target_fields"] or "Unresolved", row["type"], row["cardinality"],
+                         source_link(row["evidence"][0]["path"], row["evidence"][0]["line"], excerpts)
+                         or row["evidence"][0]["line"]] for row in er["relationships"])) + body)
             body += '<h3>Program-to-data access (CRUD)</h3><p>Operations and targets are source observations. Unresolved targets and runtime bindings require confirmation.</p>'
             body += table(["Member", "Named target", "Export match", "Operation", "Source", "Basis"], (
                 [member_link(row["program"]), row["target"], member_link(row["target_path"]) if row["target_path"] else "Unresolved",
                  row["operation"], source_link(row["program"], row["line"], excerpts) or row["line"], row["certainty"]]
                 for row in doc.get("data_access", []) if row["operation"] not in {"display", "position"}))
-        if key in {"database", "architecture", "batch"}:
+        if key in {"database", "batch"}:
             body += relationship_table(key)
         if key == "architecture":
-            for layer, label in (("processing", "Program and service processing"), ("integration", "Data and integration")):
-                if layer in graph_names:
-                    body += f'<h3>{label}</h3><p><a href="{layer}.svg">Open {label.lower()} SVG</a></p>'
-                body += relationship_table(layer)
+            body += '<h3>Component and workflow views</h3>'
+            if "component-boundaries" in graph_names:
+                body += '<figure><img src="component-boundaries.svg" alt="Source-observed component relationships by type"></figure>'
+            body += table(["View", "Purpose"], [
+                [Link("#programs", "Program processing"), "Executable components and call paths"],
+                [Link("#screens", "Interactive processing"), "5250 records and display operations"],
+                [Link("#batch", "Batch processing"), "Job submission, call order and recovery"],
+                [Link("#database", "Data"), "Logical entities, access paths and CRUD"],
+                [Link("#interfaces", "Integration"), "Inbound, outbound and callable contracts"],
+                [Link("#dependencies", "Change impact"), "Detailed directed dependency views"],
+            ])
         if key == "inventory":
-            body = table(["Member", "Kind", "Source path", "Encoding", "CCSID", "Lines", "Duplicate of", "Related analysis",
-                          "Library / source file", "Source type", "Checksum", "Compiled object / owner", "In / out", "Analysis status"],
+            builds = defaultdict(set)
+            for row in model.get("runtime_settings", []):
+                if row["source_path"]:
+                    builds[row["source_path"]].add("/".join(filter(None, [row["library"], row["object"]])))
+            body = table(["Member", "Kind", "Source path", "Related behavior", "Intended build target", "In / out", "Analysis"],
                          ([Link(object_page(doc["_maintenance"][i["path"]]), i["member"]) if "_maintenance" in doc else i["member"],
-                           i["kind"], i["path"], i["encoding"], i["ccsid"], i["line_count"],
-                           member_link(i["duplicate_of"] or ""), related_link(i["path"]),
-                           f'{i["library"] or "Unknown"} / {i["source_file"] or "Unknown"}', i.get("source_type", "Unknown"), i["sha256"],
-                           f'{i.get("object_name") or "Unknown"} {i.get("object_type") or ""} / {i.get("business_owner") or "Unknown"}',
-                           f'{i.get("incoming_dependencies", 0)} / {i.get("outgoing_dependencies", 0)}', i.get("analysis_status", "Unknown")]
-                          for i in doc["inventory"]), list(members.values())) + body
-        if key in graph_names:
+                           i["kind"], i["path"], related_link(i["path"]),
+                           ", ".join(sorted(builds[i["path"]])) or "Unspecified or ambiguous",
+                           f'{i.get("incoming_dependencies", 0)} / {i.get("outgoing_dependencies", 0)}',
+                           i.get("analysis_status", "Unknown")] for i in doc["inventory"]), list(members.values())) + body
+            body += '<details><summary>Export metadata</summary>' + table(
+                ["Source path", "Library / source file", "Encoding", "CCSID", "Lines", "Duplicate of", "Checksum"],
+                ([i["path"], f'{i["library"] or "Unspecified"} / {i["source_file"] or "Unspecified"}',
+                  i["encoding"], i["ccsid"], i["line_count"], member_link(i["duplicate_of"] or ""), i["sha256"]]
+                 for i in doc["inventory"])) + '</details>'
+        if key in graph_names and key != "architecture":
             body = f'<figure><a href="{key}.svg"><img src="{key}.svg" alt="{esc(section["title"])} diagram"></a></figure>' + body
         if key == "dependencies":
+            for layer in ("architecture", "processing", "integration"):
+                if layer in graph_names:
+                    body += f'<p><a href="{layer}.svg">Open {layer} dependency diagram</a></p>'
             body += table(["Source", "Line", "Type", "Target", "Resolution", "Export match"],
                           ([member_link(e["path"]), e["start"], e["category"], e["target"], e["resolution"], member_link(e["resolved"])]
                            for e in doc["edges"]))
         if key in {"batch", "security"}:
+            if key == "batch":
+                body = ('<h3>Source-ordered job and CL call sequences</h3><p>Confirm native escape-message propagation and restart behavior before recovering a job.</p>'
+                        + table(["Wrapper", "Step", "Command", "Target", "Source"], (
+                            [member_link(flow["path"]), order, step["source"], member_link(step["target"]) if step["target"] else "Unverified target",
+                             source_link(flow["path"], step["line"], excerpts) or step["line"]]
+                            for flow in model.get("batch_flows", []) for order, step in enumerate(flow["steps"], 1))) + body)
             operations = doc.get("maintenance", {}).get("runbook", [])
             if key == "security":
+                body = '<h3>Application authorization and configuration findings</h3>' + body
                 operations = [row for row in operations if row["area"] in {
                     "Library lists and overrides", "Configuration and authorities", "Commit and recovery"}]
             body += "<h3>Source directives in member order</h3>" + table(["Member", "Directive", "Source"],
                 ([member_link(row["path"]), row["operation"], source_link(row["path"], row["line"], excerpts) or row["line"]]
                  for row in sorted(operations, key=lambda row: (row["path"], row["line"]))))
             body += '<p>Effective runtime configuration and approved recovery steps require operational evidence.</p>'
+        if key == "interfaces":
+            body += '<h3>Exported interface samples</h3>' + table(["Source", "Encoding", "CCSID", "Records", "Decoded record lengths"], (
+                [member_link(row["path"]), row["encoding"], row["ccsid"], row["record_count"],
+                 ", ".join(map(str, row["decoded_lengths"]))]
+                for row in model.get("interface_samples", [])))
         if key == "screens":
             screens = doc.get("screen_formats", [])
             body += table(["5250 record", "Display member", "Function keys", "Subfile"], (
@@ -611,30 +900,61 @@ def render_page(doc, doxygen, graph_names):
                  ", ".join(item["command"] for item in row["keys"]) or "Unspecified", "Declared" if row["subfile"] else "Unspecified"]
                 for row in screens))
             body += relationship_table("screens")
+            body += '<h3>Display operations and program behavior</h3>' + table(
+                ["Program", "Display member", "Format", "Operation", "Behavior"],
+                ([member_link(row["program"]), member_link(row["display"]) if row["display"] else "Runtime binding unverified",
+                  row["format"], source_link(row["program"], row["line"], excerpts) or row["line"],
+                  Link("#claim-" + row["behavior"][0], claim_title[row["behavior"][0]]) if row["behavior"] else "Evidence gap"]
+                 for row in model.get("interactive_flows", [])))
             body += ('<p>Screen transitions require explicit program control-flow evidence.</p>' if screens else
                      '<p>No display records could be extracted. Supply DDS display members and their calling programs.</p>')
         if key == "risks":
             risks = doc.get("risk_register", [])
-            body += table(["ID", "Category", "Severity", "Component", "Reason", "Impact", "Next action", "Owner", "Status", "Evidence"],
+            body += table(["Category", "Root cause", "Severity", "Affected components", "Maintenance impact",
+                           "Next action", "Owner", "Findings"], (
+                [group["category"], group["cause"], group["severity"], len(group["components"]), group["impact"],
+                 group["action"], ", ".join(group["owner_roles"]), Link("#" + group["details"][0], len(group["details"]))]
+                for group in doc.get("risk_groups", [])))
+            body += '<details><summary>Detailed evidence and findings</summary>' + table(
+                          ["ID", "Category", "Severity", "Component", "Reason", "Impact", "Next action", "Owner", "Status", "Evidence"],
                           ([row["id"], row["category"], row["severity"], member_link(row["component"]) if row["component"] else "",
                             row["reason"], row["impact"], row["action"], row["owner_role"], row["status"],
                             source_link(row["evidence"][0]["path"], row["evidence"][0]["line"], excerpts)
                             if row["evidence"] else ""]
-                           for row in risks), [row["id"] for row in risks])
+                           for row in risks), [row["id"] for row in risks]) + "</details>"
         if key == "traceability":
             rows = [(t["claim_id"], e) for t in doc["traceability"] for e in t["evidence"]]
-            body = table(["Claim", "Evidence", "Path", "Lines", "SHA-256", "Provenance", "Verification"],
-                         ([Link(f"#claim-{claim_id}", claim_id), e["id"], source_link(e["path"], e["start"], excerpts) or member_link(e["path"]),
-                           f'{e["start"]}–{e["end"]}', e["sha256"], e.get("provenance"), e.get("verification")] for claim_id, e in rows),
-                         [f'trace-{claim_id}-{e["id"]}' for claim_id, e in rows])
+            body = table(["Claim", "Evidence", "Path", "Cited range", "Evidence role", "Verification"],
+                         ([Link(f"#claim-{claim_id}", claim_id), e["id"],
+                           source_link(e["path"], next(iter(e.get("precise_lines", [])), e["start"]), excerpts)
+                           or member_link(e["path"]),
+                           f'{e["start"]}–{e["end"]}', e.get("evidence_role", "Cited source range"), e.get("verification")]
+                          for claim_id, e in rows), [f'trace-{claim_id}-{e["id"]}' for claim_id, e in rows])
+            body += '<details><summary>Evidence provenance and digests</summary>' + table(
+                ["Claim", "Evidence", "Provenance", "SHA-256"],
+                ([claim_id, e["id"], e.get("provenance"), e["sha256"]] for claim_id, e in rows)) + '</details>'
         if key == "quality":
-            body = table(["Gate", "Status", "Numerator", "Denominator", "Measurement"],
+            body = '<p>Maintenance readiness requires independent scenario and semantic validation.</p>' + table(
+                         ["Gate", "Status", "Numerator", "Denominator", "Measurement"],
                          ([key.replace("_", " "), row["status"], row["numerator"], row["denominator"], row["method"]]
                           for key, row in doc["quality"].get("gates", {}).items()))
-            body += table(["Metric", "Value"], ((k.replace("_", " ").title(), v) for k, v in doc["quality"].items()
-                                                 if not isinstance(v, dict)))
+            body += table(["Section", "Retained assertions", "Evidence status"], (
+                [row["title"], len(row["claims"]), row["status"]] for row in doc["sections"]))
+            if model.get("maintenance_priority"):
+                body += '<h3>Source-ranked programs for maintenance review</h3>' + table(
+                    ["Program", "Direct callers", "Written objects", "Transaction sites", "Authored walkthrough"],
+                    ([member_link(row["path"]), row["direct_callers"], row["written_objects"],
+                      "Observed" if row["transaction_sites"] else "Unspecified",
+                      "Available" if row["authored_walkthrough"] else "Missing"]
+                     for row in model["maintenance_priority"]))
+            body += '<details><summary>Metrics, execution and review findings</summary>' + table(
+                         ["Metric", "Value"], ((k.replace("_", " ").title(), v) for k, v in doc["quality"].items()
+                                               if not isinstance(v, dict) and k != "quality_score"))
+            body += table(["Agent", "Model", "Requests", "Cache hits"], (
+                [role, entry.get("model"), entry.get("requests"), entry.get("cache_hits")]
+                for role, entry in doc["quality"].get("model_execution", {}).get("roles", {}).items()))
             body += table(["Claim", "Severity", "Finding"], ((i["claim_id"], i["severity"], i["reason"])
-                                                           for i in doc["review_issues"]))
+                                                           for i in doc["review_issues"])) + "</details>"
         if "_maintenance" in doc:
             maintenance_links = {"programs": ("maintenance/index.html", "Object and symbol reference"),
                                  "dependencies": ("maintenance/index.html", "Per-object change impact"),
@@ -653,7 +973,8 @@ def render_page(doc, doxygen, graph_names):
     maintenance = ('<div class="contents maintenance"><h2>Developer maintenance</h2><ul>'
                    '<li><a href="maintenance/index.html">Objects, symbols and change impact</a></li>'
                    '<li><a href="maintenance/interfaces.html">Interface contracts</a></li>'
-                   '<li><a href="maintenance/operations.html">Build, run and troubleshooting</a></li></ul></div>'
+                   '<li><a href="maintenance/operations.html">Build, run and troubleshooting</a></li>'
+                   '<li><a href="maintenance/troubleshooting.html">Troubleshoot by symptom or result code</a></li></ul></div>'
                    if "_maintenance" in doc else "")
     return f"""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(doc["application"])} · AS400 documentation</title><link rel="stylesheet" href="site.css"><body>
@@ -702,7 +1023,8 @@ def consolidated_graph(edges, section, inventory, layouts=()):
         if section == "database" and not (category in {"logical file base", "SQL constraint"}
                                            or rows.get(target, {}).get("kind") in DATABASE_KINDS):
             continue
-        if section == "batch" and not ("/QCL" in edge["path"] and category == "program call"):
+        if section == "batch" and not (rows.get(source, {}).get("kind") == "CL"
+                                       and category in {"program call", "program invocation"}):
             continue
         if section == "architecture" and category not in {
                 "program invocation", "program call", "logical file base", "batch", "interface", "copybook"}:
@@ -765,6 +1087,30 @@ def dot_source(graph):
     return "\n".join([*lines, "}"])
 
 
+def component_view(edges, inventory, display_edges):
+    groups = {
+        "CL": "CL orchestration", "RPG": "RPG processing", "RPGLE": "RPG processing",
+        "SQLRPGLE": "RPG processing", "COBOL": "COBOL processing", "Display file": "5250 screens",
+        "Printer file": "Reports and spool output", "Physical file": "Db2 data",
+        "Logical file": "Db2 data", "Db2 SQL": "Db2 data", "DDS": "Db2 data",
+        "Copybook": "Shared definitions", "Binder": "Shared definitions",
+    }
+    kinds = {row["path"]: groups.get(row["kind"]) for row in inventory}
+    categories = {"program call": "Calls", "program invocation": "Calls", "copybook": "Includes",
+                  "SQL read": "Reads", "SQL insert": "Writes", "SQL update": "Writes", "SQL delete": "Writes",
+                  "display operation": "Displays", "logical file base": "Uses base", "record I/O": "Accesses"}
+    connections = set()
+    for row in [*edges, *display_edges]:
+        source, target = kinds.get(row["path"]), kinds.get(row["resolved"])
+        if source and target and source != target and row["category"] in categories:
+            connections.add((source, target, categories[row["category"]]))
+    nodes = {name: "n" + digest(name.encode())[:16] for name in sorted({k for row in connections for k in row[:2]})}
+    return {"nodes": [{"id": ident, "member": name, "path": name, "library": "", "kind": ""}
+                      for name, ident in nodes.items()],
+            "connections": [{"source": nodes[left], "target": nodes[right], "type": label}
+                            for left, right, label in sorted(connections)]}
+
+
 class AssetLinks(HTMLParser):
     def __init__(self, data):
         super().__init__()
@@ -807,6 +1153,9 @@ def package(doc, snapshot=None):
     assets = {"site.css": STYLE.encode(), "search.js": JS.encode()}
     members, runbook, anchors = build_reference(doc, snapshot)
     titles = {row["id"]: row["title"] for row in doc["sections"]}
+    claim_titles = {entry["id"]: entry.get("heading") or entry["text"][:140]
+                    for section in doc["sections"] for entry in section["claims"]}
+    model = doc.get("developer_maintenance") or developer_index(doc, snapshot)
     excerpts = {}
     if snapshot is not None:
         wanted = {path: set(lines) for path, lines in anchors.items() if lines}
@@ -820,6 +1169,19 @@ def package(doc, snapshot=None):
         for layout in doc["record_layouts"]:
             wanted.setdefault(layout["path"], set()).update(
                 [layout["line"], *(row["line"] for row in [*layout["fields"], *layout["keys"], *layout["references"]])])
+            if layout.get("unique_access_path_line"):
+                wanted[layout["path"]].add(layout["unique_access_path_line"])
+        for row in [*model["troubleshooting"], *model["operations_notes"], *model["runtime_settings"],
+                    *model["reconciliation_queries"],
+                    *(ref for relation in model["database"]["relationships"] for ref in relation["evidence"])]:
+            wanted.setdefault(row["path"], set()).add(row["line"])
+        for row in model["troubleshooting"]:
+            wanted[row["path"]].add(row["result_line"])
+        for flow in model["batch_flows"]:
+            wanted.setdefault(flow["path"], set()).update(step["line"] for step in flow["steps"])
+        for path, program in model["programs"].items():
+            wanted.setdefault(path, set()).update(site["line"] for site in
+                                                  [*program["transaction_sites"], *program.get("counter_sites", [])])
         for row in doc.get("data_access", []) + doc.get("field_usage", []):
             wanted.setdefault(row["program"], set()).add(row["line"])
         for screen in doc.get("screen_formats", []):
@@ -831,7 +1193,7 @@ def package(doc, snapshot=None):
         for path, requested in wanted.items():
             if path not in snapshot.paths:
                 continue
-            lines = tuple(redact_lines(snapshot.lines(path)))
+            lines = tuple(redact_lines(snapshot.lines(path), structural=snapshot.paths[path]["kind"] in PROGRAMS))
             excerpts[path] = {number: lines[number - 1] for number in requested if 1 <= number <= len(lines)}
             page_links = {number: sorted(claims) for number, claims in backlinks.get(path, {}).items()}
             if excerpts[path]:
@@ -842,10 +1204,11 @@ def package(doc, snapshot=None):
                 ref["excerpt"] = "\n".join(lines[number] for number in range(ref["start"], ref["end"] + 1)
                                           if number in lines)[:1200] or None
     interface_findings = compare_signatures(members, snapshot)
-    assets.update(render_maintenance(members, runbook, excerpts, titles, interface_findings, doc.get("provenance", {})))
+    assets.update(render_maintenance(members, runbook, excerpts, titles, interface_findings, doc.get("provenance", {}),
+                                     model, claim_titles))
     doc["maintenance"] = {"index": "maintenance/index.html", "interfaces": "maintenance/interfaces.html",
                           "operations": "maintenance/operations.html", "members": list(members.values()), "runbook": runbook,
-                          "interface_findings": interface_findings}
+                          "interface_findings": interface_findings, "troubleshooting": "maintenance/troubleshooting.html"}
     doc["quality"]["maintenance"] = {"objects": len(members), "symbols": sum(len(row["symbols"]) for row in members.values()),
                                      "contracts": sum(len(row["contracts"]) for row in members.values()),
                                      "operations": len(runbook)}
@@ -858,10 +1221,30 @@ def package(doc, snapshot=None):
         if MODE == "azure" and not (dot and doxygen):
             raise RuntimeError("Graphviz and Doxygen are required in the Azure processing image.")
         graph_names = set()
+        er = model["database"]
+        if er["entities"]:
+            logical = {"nodes": [{"id": row["id"].replace("-", "_"), "member": row["label"], "library": None,
+                                  "path": row["path"], "kind": row["format"]} for row in er["entities"]],
+                       "connections": [{**row, "source": row["source"].replace("-", "_"),
+                                        "target": row["target"].replace("-", "_")} for row in er["relationships"]]}
+            assets["logical-data.dot"] = dot_source(logical).encode()
+            if dot:
+                (temp / "logical-data.dot").write_bytes(assets["logical-data.dot"])
+                run_renderer([dot, "-Tsvg", "logical-data.dot", "-o", "logical-data.svg"], temp)
+                assets["logical-data.svg"] = (temp / "logical-data.svg").read_bytes()
+                graph_names.add("logical-data")
         screen_edges = [{"path": row["program"], "resolved": row["target_path"], "target": row["target"],
                          "start": row["line"], "category": "display operation", "resolution": "export candidate",
                          "id": f'{row["program"]}:{row["line"]}'}
                         for row in doc.get("data_access", []) if row["operation"] == "display" and row["target_path"]]
+        boundaries = component_view(doc["edges"], doc["inventory"], screen_edges)
+        if boundaries["connections"]:
+            assets["component-boundaries.dot"] = dot_source(boundaries).encode()
+            if dot:
+                (temp / "component-boundaries.dot").write_bytes(assets["component-boundaries.dot"])
+                run_renderer([dot, "-Tsvg", "component-boundaries.dot", "-o", "component-boundaries.svg"], temp)
+                assets["component-boundaries.svg"] = (temp / "component-boundaries.svg").read_bytes()
+                graph_names.add("component-boundaries")
         for section in ("architecture", "processing", "database", "integration", "batch", "screens"):
             graph = consolidated_graph(screen_edges if section == "screens" else doc["edges"],
                                        section, doc["inventory"], doc["record_layouts"])

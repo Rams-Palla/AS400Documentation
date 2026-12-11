@@ -88,6 +88,14 @@ async def run_role(role, payload, client, model, *, feedback_routing=False, sour
                 continue
             result = (schema.model_validate(response.value) if response.value is not None
                       else schema.model_validate_json(response.text))
+            if role == "A4":
+                expected = {claim["id"] for claim in context.claims}
+                returned = [entry.claim_id for entry in result.verdicts]
+                if len(returned) != len(expected) or set(returned) != expected:
+                    if attempt:
+                        raise OutputValidationFailed("Each assertion must have exactly one verdict.")
+                    record("agent.validation_retries", 1, {"agent": role}, kind="counter")
+                    continue
         except (ChatClientException, ValidationError) as exc:
             invalid = exc.__cause__ if isinstance(exc, ChatClientException) else exc
             if not isinstance(invalid, ValidationError):

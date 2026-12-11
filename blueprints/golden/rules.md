@@ -17,3 +17,5 @@ Account inquiry. Unknown account handling. If the account key has no matching re
 ## Section acceptance
 
 Use capability, sub-function and named rule. Classify business policy, technical processing or control. Supply trigger, conditions, actions, default paths, outputs and risks.
+
+Maintenance requirements: Write rules by business capability, with actor or precondition, calculation or precedence, success path, failure path and return code, data impact and source. Describe inclusive and exclusive boundaries precisely. Keep technical initialization, build, and concurrency controls outside business rules.

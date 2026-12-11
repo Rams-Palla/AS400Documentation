@@ -54,6 +54,8 @@ Feedback also accepts a stable `rule_id` in the Rules section and a `severity` o
 
 Engineers can change the versioned [blueprints](blueprints), [IBM i parser](app/discovery.py), or [assembly engine](app/assembly.py), then record the change and regenerate. Open engineering items and fixes without a regenerated draft block approval. A manual rerun can also accept a comment via `--comment`. The run preserves earlier drafts for comparison.
 
+The manual includes a searchable symptom and result-code catalogue, member walkthroughs, source-ordered CL workflows, and a logical data model. Follow these views to the original source and exported object references. Coverage and citation checks appear separately from semantic accuracy, native runtime behavior, and IBM i maintenance acceptance.
+
 ## Validated CLMAPP walkthrough
 
 With the renderers configured, generate a synthetic example that submits inventory feedback, reruns Discovery, approves v2, and publishes the ZIP:
@@ -73,4 +75,6 @@ $demoProject = (Get-Content samples/execution-results.json -Raw | ConvertFrom-Js
 ## Enable Azure model execution
 
 The four code-first MAF agents call Azure OpenAI directly. In new direct-mode runs, A1 and A2 interpret original source spans, and A4 checks the authored claims against those spans. To enable them locally, copy the settings from `config/.env.example`, set the model endpoint and deployment names, and sign in with Azure CLI or set a local API key. Run `python -m app.cli check-model` before selecting your ZIP. Local deterministic mode remains available for testing. [Azure setup and verification](docs/azure.md#direct-azure-openai)
+
+Direct-mode A4 uses two concurrent evidence-review batches by default. Set `A4_REVIEW_CONCURRENCY=1` for a serial comparison. Set the optional `A4_REVIEW_RPM` to the request budget available to this run (default 30). Both workers share that budget and the existing `FOUNDRY_TPM_PER_LANE` pacing setting. Evidence-phase CLI status records fresh and reused verdicts, HTTP requests, throttling responses, and time spent waiting for the limiter.
 

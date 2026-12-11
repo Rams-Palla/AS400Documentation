@@ -53,19 +53,20 @@ def direct_settings():
 
 
 class DirectAgent:
-    def __init__(self, role, settings=None):
+    def __init__(self, role, settings=None, *, request_hooks=None):
         if role not in ROLES:
             raise ValueError("Agent role is outside the approved registry.")
         settings = settings if settings is not None else direct_settings()
         self.role = role
         self.endpoint = settings["endpoint"]
         self.model = REVIEW_MODEL if role == "A4" else PRIMARY_MODEL
+        self.request_hooks = request_hooks
         self.resources = AsyncExitStack()
 
     async def __aenter__(self):
         from agent_framework.openai import OpenAIChatClient
         from azure.identity import get_bearer_token_provider
-        from openai import AsyncOpenAI
+        from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
         async with AsyncExitStack() as resources:
             key = (os.getenv("AZURE_OPENAI_API_KEY") or "").strip() if MODE == "local" else ""
@@ -80,8 +81,12 @@ class DirectAgent:
                     return await asyncio.to_thread(get_token)
 
                 auth = get_access_token
+            transport = {}
+            if self.request_hooks is not None:
+                transport["http_client"] = await resources.enter_async_context(
+                    DefaultAsyncHttpxClient(event_hooks=self.request_hooks))
             client = await resources.enter_async_context(AsyncOpenAI(
-                base_url=self.endpoint, api_key=auth, max_retries=2, timeout=120))
+                base_url=self.endpoint, api_key=auth, max_retries=2, timeout=120, **transport))
             self.client = OpenAIChatClient(model=self.model, async_client=client)
             self.resources = resources.pop_all()
         return self

@@ -354,6 +354,46 @@
         }
       }
     },
+    "feature_associations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["program", "rule", "source"],
+        "properties": {
+          "program": {"type": "string"},
+          "rule": {"type": "string"},
+          "source": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["path", "start", "end"],
+              "properties": {
+                "path": {"type": "string"},
+                "start": {"type": "integer", "minimum": 1},
+                "end": {"type": "integer", "minimum": 1}
+              }
+            }
+          }
+        }
+      }
+    },
+    "developer_maintenance": {
+      "type": "object",
+      "required": ["programs", "capabilities", "troubleshooting", "batch_flows", "operations_notes", "runtime_settings", "interface_samples", "database"],
+      "properties": {
+        "programs": {"type": "object"},
+        "capabilities": {"type": "array"},
+        "troubleshooting": {"type": "array"},
+        "batch_flows": {"type": "array"},
+        "operations_notes": {"type": "array"},
+        "runtime_settings": {"type": "array"},
+        "interactive_flows": {"type": "array"},
+        "lifecycle_views": {"type": "array"},
+        "interface_samples": {"type": "array"},
+        "database": {"type": "object", "required": ["entities", "relationships"]}
+      }
+    },
     "record_layouts": {
       "type": "array",
       "items": {

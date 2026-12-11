@@ -10,6 +10,7 @@ import pytest
 
 from app import agents, cli, direct, rework, workflow
 from app.discovery import discover
+from app.evidence_review import ReviewRateLimit, review_batches
 from app.source_evidence import SourceEvidence
 from app.store import LocalStore, digest
 
@@ -31,6 +32,7 @@ def model_wire(monkeypatch, incomplete_responses):
     monkeypatch.setenv("AZURE_OPENAI_REVIEW_DEPLOYMENT", "gpt-5.1")
     monkeypatch.delenv("AZURE_OPENAI_RESOURCE_ID", raising=False)
     monkeypatch.setenv("FOUNDRY_TPM_PER_LANE", "1000000000")
+    monkeypatch.setenv("A4_REVIEW_RPM", "1000000000")
     monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
     for module in (agents, cli, rework, workflow):
         monkeypatch.setattr(module, "AGENT_RUNTIME", "direct")
@@ -137,8 +139,15 @@ def model_wire(monkeypatch, incomplete_responses):
         return Response(200, json=result)
 
     monkeypatch.setattr(direct, "credential", Identity)
-    monkeypatch.setattr(openai, "AsyncOpenAI", lambda **kwargs: real_client(
-        http_client=AsyncClient(transport=MockTransport(send)), **kwargs))
+    monkeypatch.setattr(openai, "DefaultAsyncHttpxClient",
+                        lambda **kwargs: AsyncClient(transport=MockTransport(send), **kwargs))
+
+    def model_client(**kwargs):
+        if "http_client" not in kwargs:
+            kwargs["http_client"] = AsyncClient(transport=MockTransport(send))
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", model_client)
     return called
 
 
@@ -147,6 +156,82 @@ def test_rejects_a_different_review_deployment(model_wire, monkeypatch, capsys):
     assert cli.main(["check-model"]) == 1
     assert model_wire == []
     assert "Approved names are gpt-5-mini for A1–A3 and gpt-5.1 for A4." in capsys.readouterr().err
+
+
+def test_a4_parallel_reviews_match_serial_and_reuse_independent_verdicts(model_wire, monkeypatch, tmp_path):
+    facts = {key: {"id": key, "source": f"Inventory operation {key}"} for key in ("s1", "s2", "s3")}
+    first = {"id": "one", "evidence": ["s1"], "section": "programs", "text": "Read stock balance."}
+    second = {"id": "two", "evidence": ["s2"], "section": "programs", "text": "Write the count."}
+    third = {"id": "three", "evidence": ["s1"], "section": "rules", "text": "Read current balance."}
+    fourth = {"id": "four", "evidence": ["s3"], "section": "rules", "text": "Reject negative counts."}
+    groups = list(review_batches([first, second, third], facts))
+    assert groups == [([first, third, second], [facts["s1"], facts["s2"]])]
+    active = peak = 0
+    original = direct.DirectAgent.invoke
+
+    async def measured(agent, payload, **kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(active, peak)
+        try:
+            await asyncio.sleep(0.03 if payload["claims"][0]["id"] == "one" else 0.005)
+            return await original(agent, payload, **kwargs)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(direct.DirectAgent, "invoke", measured)
+    store = LocalStore(tmp_path / "reviews")
+
+    def execute(claims, concurrency, folder=None, feedback=""):
+        monkeypatch.setenv("A4_REVIEW_CONCURRENCY", str(concurrency))
+        contexts = [
+            agents.AgentContext(evidence=refs, claims=batch, feedback=feedback,
+                                sections=list(dict.fromkeys(claim["section"] for claim in batch)))
+            for batch, refs in [*review_batches(claims, facts), ([fourth], [facts["s3"]])]
+        ]
+        return asyncio.run(agents.remote_analysis("A4", contexts, (store, folder) if folder else None))
+
+    serial, serial_metrics, _ = execute([first, second, third], 1)
+    assert peak == 1
+    parallel, metrics, _ = execute([first, second, third], 2, "review")
+    assert peak == 2 and parallel == serial
+    assert metrics["http_requests"] == serial_metrics["http_requests"] == 2
+    assert metrics["fresh_verdicts"] == 4 and metrics["reused_verdicts"] == 0
+
+    revised = {**first, "id": "revised", "text": "Read stock balance for the current item."}
+    output, metrics, _ = execute([revised, second, third], 2, "review")
+    assert {row["claim_id"] for batch in output for row in batch["verdicts"]} == {"revised", "two", "three", "four"}
+    assert metrics["fresh_verdicts"] == metrics["reused_verdicts"] == 2
+    assert metrics["reused_batches"] == 1
+    _, metrics, _ = execute([revised, second, third], 2, "review", feedback="Verify the item filter.")
+    assert metrics["fresh_verdicts"] == 4 and metrics["reused_verdicts"] == 0
+
+
+def test_a4_rate_limit_shares_azure_cooldown(model_wire):
+    from types import SimpleNamespace
+
+    async def exercise():
+        totals = {"http_requests": 0, "throttle_responses": 0, "rate_limit_wait_ms": 0}
+        limiter = ReviewRateLimit(totals)
+        await limiter.response(SimpleNamespace(status_code=429, headers={"retry-after-ms": "35"}))
+        request = SimpleNamespace(content=b"request")
+        await asyncio.gather(limiter.request(request), limiter.request(request))
+        return totals
+
+    totals = asyncio.run(exercise())
+    assert totals["throttle_responses"] == 1 and totals["http_requests"] == 2
+    assert totals["rate_limit_wait_ms"] >= 60
+
+
+def test_a4_splits_a_batch_after_structured_output_retry(model_wire, incomplete_responses):
+    incomplete_responses.update({1: "valid", 2: "valid"})
+    context = agents.AgentContext(evidence=[], feedback="", sections=["batch"], claims=[
+        {"id": ident, "section": "batch", "text": f"Process schedule {ident}.", "evidence": []}
+        for ident in ("one", "two")
+    ])
+    output, metrics, _ = asyncio.run(agents.remote_analysis("A4", [context]))
+    assert [row["claim_id"] for batch in output for row in batch["verdicts"]] == ["one", "two"]
+    assert metrics["split_batches"] == 1 and metrics["http_requests"] == 4
 
 
 def test_interactive_review_revises_only_selected_section_and_publishes(model_wire, monkeypatch, tmp_path, capsys):

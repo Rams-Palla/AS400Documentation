@@ -1,0 +1,444 @@
+{
+  "dataset": "CLMAPP source-anchored maintenance cases",
+  "scenarios": [
+    {
+      "id": "M01",
+      "objective": "Queue payment reserve rejection",
+      "source": [
+        {
+          "member": "CLMPAYQ.SQLRPGLE",
+          "start": 23,
+          "end": 29,
+          "tokens": [
+            "NORESERVE"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "noreserve"
+      ],
+      "codes": [
+        "NORESERVE"
+      ]
+    },
+    {
+      "id": "M02",
+      "objective": "Queue payment assessment cap",
+      "source": [
+        {
+          "member": "CLMPAYQ.SQLRPGLE",
+          "start": 27,
+          "end": 29,
+          "tokens": [
+            "ASSESSCAP"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "assesscap"
+      ],
+      "codes": [
+        "ASSESSCAP"
+      ]
+    },
+    {
+      "id": "M03",
+      "objective": "Create payment with initial state",
+      "source": [
+        {
+          "member": "CLMPAYQ.SQLRPGLE",
+          "start": 30,
+          "end": 31,
+          "tokens": [
+            "insert into cpay",
+            "'P'",
+            "'00000000'"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "cpay",
+        "insert"
+      ]
+    },
+    {
+      "id": "M04",
+      "objective": "Issue payment and create outbound record",
+      "source": [
+        {
+          "member": "CLMPAYI.SQLRPGLE",
+          "start": 26,
+          "end": 34,
+          "tokens": [
+            "PAYSTAT",
+            "COUTBOUND",
+            "cents=amt*100"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "coutbound"
+      ]
+    },
+    {
+      "id": "M05",
+      "objective": "Void queued payment",
+      "source": [
+        {
+          "member": "CLMVOID.SQLRPGLE",
+          "start": 12,
+          "end": 17,
+          "tokens": [
+            "PAYSTAT='V'",
+            "PAYSTATE"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "void",
+        "paystat"
+      ]
+    },
+    {
+      "id": "M06",
+      "objective": "Reject inactive policy",
+      "source": [
+        {
+          "member": "CLMTERM.CBLLE",
+          "start": 8,
+          "end": 12,
+          "tokens": [
+            "POLSTATE"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "polstate"
+      ],
+      "codes": [
+        "POLSTATE"
+      ]
+    },
+    {
+      "id": "M07",
+      "objective": "Policy term boundaries and caller handling",
+      "source": [
+        {
+          "member": "CLMTERM.CBLLE",
+          "start": 8,
+          "end": 12,
+          "tokens": [
+            "T-LOSS < T-START",
+            "T-LOSS >= T-END"
+          ]
+        },
+        {
+          "member": "CLMREG.SQLRPGLE",
+          "start": 29,
+          "end": 30,
+          "tokens": [
+            "if rc<>'OK'"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "outofterm"
+      ],
+      "callee": "CLMTERM.CBLLE",
+      "codes": [
+        "OUTOFTERM"
+      ]
+    },
+    {
+      "id": "M08",
+      "objective": "Duplicate claim prevention",
+      "source": [
+        {
+          "member": "CLMREG.SQLRPGLE",
+          "start": 22,
+          "end": 24,
+          "tokens": [
+            "EXISTS"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "exists"
+      ],
+      "codes": [
+        "EXISTS"
+      ]
+    },
+    {
+      "id": "M09",
+      "objective": "Duplicate request and receipt replay",
+      "source": [
+        {
+          "member": "CLMPROC.SQLRPGLE",
+          "start": 43,
+          "end": 48,
+          "tokens": [
+            "CRECEIPT",
+            "rc=saved",
+            "rollback"
+          ]
+        },
+        {
+          "member": "CLMIMPORT.SQLRPGLE",
+          "start": 23,
+          "end": 27,
+          "tokens": [
+            "DUPREQUEST"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "receipt"
+      ]
+    },
+    {
+      "id": "M10",
+      "objective": "Initial and existing version validation",
+      "source": [
+        {
+          "member": "CLMREG.SQLRPGLE",
+          "start": 19,
+          "end": 22,
+          "tokens": [
+            "ver<>0",
+            "VERSION"
+          ]
+        },
+        {
+          "member": "CLMPROC.SQLRPGLE",
+          "start": 55,
+          "end": 62,
+          "tokens": [
+            "expver<>ver",
+            "VERSION"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "version"
+      ]
+    },
+    {
+      "id": "M11",
+      "objective": "Financial authorization and approval",
+      "source": [
+        {
+          "member": "CLMAUTH.SQLRPGLE",
+          "start": 15,
+          "end": 25,
+          "tokens": [
+            "FINAUTH",
+            "APPROVAL",
+            "ap=who"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "approval"
+      ]
+    },
+    {
+      "id": "M12",
+      "objective": "Reserve floor and coverage limit",
+      "source": [
+        {
+          "member": "CLMRES.SQLRPGLE",
+          "start": 23,
+          "end": 28,
+          "tokens": [
+            "RESFLOOR",
+            "COVLIMIT"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "resfloor"
+      ],
+      "codes": [
+        "RESFLOOR",
+        "COVLIMIT"
+      ]
+    },
+    {
+      "id": "M13",
+      "objective": "Closure and reopening",
+      "source": [
+        {
+          "member": "CLMLIFE.SQLRPGLE",
+          "start": 15,
+          "end": 34,
+          "tokens": [
+            "act='RO'",
+            "PENDING",
+            "DIARYOPEN"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "reopen"
+      ]
+    },
+    {
+      "id": "M14",
+      "objective": "Inbound validation and amount mapping",
+      "source": [
+        {
+          "member": "CLMIMPORT.SQLRPGLE",
+          "start": 16,
+          "end": 32,
+          "tokens": [
+            "%dec",
+            "/100",
+            "insert into CREQ"
+          ]
+        },
+        {
+          "member": "INREC.CPY",
+          "start": 1,
+          "end": 14,
+          "tokens": [
+            "PIC"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "amount"
+      ]
+    },
+    {
+      "id": "M15",
+      "objective": "Interactive request creation",
+      "source": [
+        {
+          "member": "CLMENTRY.SQLRPGLE",
+          "start": 9,
+          "end": 23,
+          "tokens": [
+            "exfmt",
+            "insert into CREQ",
+            "Process(SRID:rc)"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "request"
+      ],
+      "callee": "CLMPROC.SQLRPGLE"
+    },
+    {
+      "id": "M16",
+      "objective": "Batch interruption and recovery",
+      "source": [
+        {
+          "member": "CLMBATCH.SQLRPGLE",
+          "start": 11,
+          "end": 23,
+          "tokens": [
+            "CRECEIPT",
+            "rollback",
+            "rejected+=1",
+            "insert into CRUN"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "rollback"
+      ],
+      "callee": "CLMPROC.SQLRPGLE"
+    },
+    {
+      "id": "M17",
+      "objective": "Field change impact",
+      "source": [
+        {
+          "member": "CFEAT.PF",
+          "start": 1,
+          "end": 11,
+          "tokens": [
+            "RESAMT"
+          ]
+        },
+        {
+          "member": "CLMRES.SQLRPGLE",
+          "start": 24,
+          "end": 28,
+          "tokens": [
+            "RESAMT"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "resamt"
+      ]
+    },
+    {
+      "id": "M18",
+      "objective": "Copybook-mediated invocation",
+      "source": [
+        {
+          "member": "CLMBATCH.SQLRPGLE",
+          "start": 17,
+          "end": 17,
+          "tokens": [
+            "Process(rid:rc)"
+          ]
+        },
+        {
+          "member": "PROCPR.RPGLEINC",
+          "start": 1,
+          "end": 4,
+          "tokens": [
+            "EXTPGM"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "process"
+      ],
+      "callee": "CLMPROC.SQLRPGLE"
+    },
+    {
+      "id": "M19",
+      "objective": "Interface parameter change impact",
+      "source": [
+        {
+          "member": "CLMIMPORT.SQLRPGLE",
+          "start": 4,
+          "end": 6,
+          "tokens": [
+            "inputRecord",
+            "result char(16)"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "validate"
+      ],
+      "parameters": 2
+    },
+    {
+      "id": "M20",
+      "objective": "Financial and operational reconciliation",
+      "source": [
+        {
+          "member": "RECON.SQL",
+          "start": 2,
+          "end": 14,
+          "tokens": [
+            "COUTBOUND",
+            "SUM(AMOUNT)"
+          ]
+        }
+      ],
+      "narrative_terms": [
+        "reconcil"
+      ],
+      "reconciliation": true
+    }
+  ]
+}

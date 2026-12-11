@@ -1,7 +1,8 @@
 """Extract exact DDS and SQL declarations and index documented capabilities."""
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 
+from .discovery import PROGRAMS
 from .store import digest
 
 DATABASE_KINDS = {"Physical file", "Logical file", "DDS", "Db2 SQL"}
@@ -14,6 +15,38 @@ DDS_DECL = re.compile(r'^\s*A\s+(?:(R|K)\s+)?([A-Z@$#][\w@$#]*)\b(.*)', re.I)
 DDS_FIELD = re.compile(r'^\s+(?:(\d+)\s*([A-Z])?(?:\s+(\d+))?|([A-Z])\b)', re.I)
 DDS_TYPES = {"A": "Character", "S": "Zoned decimal", "P": "Packed decimal", "B": "Binary",
              "F": "Floating point", "L": "Date", "T": "Time", "Z": "Timestamp", "H": "Hexadecimal"}
+
+
+BUILD_TYPES = {
+    "CRTBNDRPG": {"RPG", "RPGLE", "SQLRPGLE"}, "CRTRPGMOD": {"RPGLE", "SQLRPGLE"},
+    "CRTBNDCBL": {"COBOL"}, "CRTCBLMOD": {"COBOL"}, "CRTBNDCL": {"CL"}, "CRTCLMOD": {"CL"},
+    "CRTCLPGM": {"CL"}, "CRTPF": {"Physical file"}, "CRTLF": {"Logical file"}, "CRTDSPF": {"Display file"},
+}
+BUILD_OBJECT = re.compile(r"\b(?:PGM|MODULE|FILE)\(\s*([\w@$#]+)(?:[/.]([\w@$#]+))?\s*\)", re.I)
+BUILD_MEMBER = re.compile(r"\bSRCMBR\(\s*([\w@$#]+)\s*\)", re.I)
+
+
+def declared_build_targets(snapshot):
+    """Link literal IBM i compile targets to one compatible exported member."""
+    members = defaultdict(list)
+    for path, row in snapshot.paths.items():
+        members[row["member"].upper()].append((path, row["kind"]))
+    for path, row in snapshot.paths.items():
+        if row["kind"] != "CL":
+            continue
+        for line, text in enumerate(snapshot.lines(path), 1):
+            code = text.strip().upper()
+            directive = code.split(maxsplit=1)[0] if code else ""
+            target = BUILD_OBJECT.search(code)
+            if directive not in BUILD_TYPES or not target or "SRCSTMF(" in code:
+                continue
+            library = target[1] if target[2] else None
+            obj = target[2] or target[1]
+            member = BUILD_MEMBER.search(code)
+            name = member[1] if member else obj
+            candidates = [source for source, kind in members[name] if kind in BUILD_TYPES[directive]]
+            yield {"path": path, "line": line, "object": obj, "library": library, "member": name,
+                   "source_path": candidates[0] if len(candidates) == 1 else None, "directive": directive}
 
 
 def sql_items(source, start):
@@ -49,12 +82,19 @@ def declared_layouts(path, lines, kind, member):
         for match in TABLE.finditer(blank_sql_literals(source)):
             fields = []
             references = []
+            foreign_keys = []
             keys = []
             for item, start in sql_items(source, match.end()):
                 line = source.count("\n", 0, start + len(item) - len(item.lstrip())) + 1
-                for reference in SQL_REFERENCE.finditer(blank_sql_literals(item)):
-                    references.append({"target": reference[1], "line": source.count("\n", 0, start + reference.start()) + 1})
                 column = SQL_TYPE.match(item)
+                for reference in SQL_REFERENCE.finditer(blank_sql_literals(item)):
+                    fields_match = re.match(r"\s*\(([^)]+)\)", item[reference.end():])
+                    source_key = re.search(r"\bFOREIGN\s+KEY\s*\(([^)]+)\)", item[:reference.start()], re.I)
+                    base_ref = {"target": reference[1], "line": source.count("\n", 0, start + reference.start()) + 1}
+                    references.append(base_ref)
+                    field_name = column[1] if column and column[1].upper() not in {"CONSTRAINT", "FOREIGN"} else None
+                    foreign_keys.append({**base_ref, "fields": source_key[1].strip() if source_key else field_name,
+                                         "target_fields": fields_match[1].strip() if fields_match else None})
                 if table_key := re.search(r"^\s*(?:CONSTRAINT\s+[\w]+\s+)?(PRIMARY\s+KEY|UNIQUE)\s*\(([^)]+)\)", item, re.I):
                     keys.append({"name": table_key[2].strip(), "kind": table_key[1].upper(), "line": line})
                 if not column or column[1].upper() in {"CONSTRAINT", "PRIMARY", "FOREIGN", "CHECK", "UNIQUE"}:
@@ -69,7 +109,8 @@ def declared_layouts(path, lines, kind, member):
                     keys.append({"name": column[1], "kind": column_key[1].upper(), "line": line})
                 fields.append(field)
             yield {"name": match[1], "path": path, "kind": kind, "line": source.count("\n", 0, match.start()) + 1,
-                   "fields": fields, "keys": keys, "references": references, "object_kind": "SQL table"}
+                   "fields": fields, "keys": keys, "references": references, "foreign_keys": foreign_keys,
+                   "object_kind": "SQL table"}
         for match in SQL_ACCESS_PATH.finditer(blank_sql_literals(source)):
             token = "ON" if match[1].upper() == "INDEX" else "FROM|JOIN"
             dependencies = [{"target": target[1], "line": source.count("\n", 0, match.start(3) + target.start()) + 1}
@@ -79,14 +120,22 @@ def declared_layouts(path, lines, kind, member):
                    "fields": [], "keys": [], "references": dependencies, "object_kind": f"SQL {match[1].lower()}"}
         return
     record = None
+    unique_line = None
     for line_number, line in enumerate(lines, 1):
-        if line.lstrip().startswith(("A*", "a*")) or not (match := DDS_DECL.match(line)):
+        if line[6:7] == "*" or line.lstrip().upper().startswith("A*"):
+            continue
+        if re.fullmatch(r"\s*A\s+UNIQUE\s*", line, re.I):
+            unique_line = line_number
+            continue
+        if not (match := DDS_DECL.match(line)):
             continue
         role, name, suffix = match.groups()
         name = name.upper()
         if role and role.upper() == "R":
             record = {"name": name, "path": path, "kind": kind, "line": line_number, "fields": [], "keys": [],
                       "references": []}
+            if unique_line:
+                record["unique_access_path_line"] = unique_line
             yield record
         elif record and role and role.upper() == "K":
             record["keys"].append({"name": name, "line": line_number, "kind": "DDS access path"})
@@ -149,6 +198,8 @@ def language_layouts(path, lines, kind, member):
                                              "attributes": field[5].strip() or None})
         if kind in {"COBOL", "Copybook"}:
             source = re.sub(r"^\d{6}\s+", "", source)
+            if cobol and re.match(r"^COPY\b", source, re.I):
+                cobol["external_layout"] = True
             field = re.match(r"^(\d{2})\s+([\w-]+)\b(.*)", source, re.I)
             if not field or not 1 <= int(field[1]) <= 49:
                 continue
@@ -158,20 +209,118 @@ def language_layouts(path, lines, kind, member):
             if re.search(r"\b(?:PIC(?:TURE)?|OCCURS|REDEFINES)\b", field[3], re.I):
                 pic = re.search(r"\bPIC(?:TURE)?\s+(?:IS\s+)?([^\s.]+)", field[3], re.I)
                 cobol["fields"].append({"name": field[2].upper(), "type": pic[1] if pic else None,
-                                        "size": None, "scale": None, "line": number, "attributes": field[3].strip()})
+                                        "size": None, "scale": None, "line": number, "level": int(field[1]),
+                                        "attributes": field[3].strip()})
+
+
+def add_display_positions(record):
+    """Assign positions only for a flat, explicit COBOL DISPLAY record."""
+    if (record["kind"] not in {"Copybook", "COBOL"} or not record["fields"] or record.get("external_layout")
+            or re.search(r"\b(?:OCCURS|REDEFINES|USAGE)\b", record.get("definition") or "", re.I)):
+        return
+    fields = record["fields"]
+    if any(field.get("level") != 5 for field in fields):
+        return
+    lengths = []
+    for field in fields:
+        raw = field.get("attributes", "")
+        if re.search(r"\b(?:OCCURS|REDEFINES|RENAMES|COMP(?:-[1-5])?|BINARY|PACKED-DECIMAL|SIGN|SYNCHRONIZED|SYNC)\b",
+                     raw, re.I):
+            return
+        picture = re.fullmatch(r"([X9A])(?:\((\d+)\)|\1*)", field.get("type") or "", re.I)
+        if not picture:
+            return
+        lengths.append(int(picture[2]) if picture[2] else len(picture[0]))
+    start = 1
+    for field, length in zip(fields, lengths, strict=True):
+        field["size"] = str(length)
+        field["character_positions"] = [start, start + length - 1]
+        start += length
+    record["display_length"] = start - 1
+
+
+def feature_key(name):
+    return " ".join(re.findall(r"\w+", (name or "").casefold()))
 
 
 def feature_index(claims):
+    identities = defaultdict(set)
+    preferred = Counter()
+    for claim in claims:
+        if claim["section"] in {"programs", "rules"} and claim.get("semantic_review") == "supported":
+            name = feature_key(claim.get("feature"))
+            detail = claim.get("detail") or {}
+            kind = detail.get("capability_type") or "business"
+            if name:
+                preferred[kind, name] += 1
+                for synonym in detail.get("equivalent_feature_labels", []):
+                    if alias := feature_key(synonym):
+                        identities[kind, alias].add(name)
+    parents = {}
+
+    def root(key):
+        while key in parents:
+            key = parents[key]
+        return key
+
+    for (kind, alias), choices in sorted(identities.items()):
+        if len(choices) != 1:
+            continue
+        first, second = root((kind, alias)), root((kind, next(iter(choices))))
+        if first != second:
+            canonical, other = sorted((first, second), key=lambda key: (-preferred[key], key))
+            parents[other] = canonical
     groups = {}
     for claim in claims:
         if claim["section"] not in {"programs", "rules"}:
             continue
         name = " ".join((claim.get("feature") or "").split())
-        key = re.sub(r"[^\w ]+", "", name.casefold()).strip()
-        group = groups.setdefault(key, {"id": "feature-" + digest(key.encode())[:24],
-                                        "name": name or "Functionality unresolved", "units": [], "rules": []})
+        detail = claim.get("detail") or {}
+        kind = detail.get("capability_type") or "business"
+        key = feature_key(name)
+        _, key = root((kind, key))
+        group = groups.setdefault((kind, key), {"id": "feature-" + digest(f"{kind}/{key}".encode())[:24],
+                                        "name": name or "Functionality unresolved", "units": [], "rules": [],
+                                        "kind": kind, "domain": detail.get("domain"), "subfunctions": {}})
+        if feature_key(name) == key:
+            group["name"] = name or "Functionality unresolved"
         group["units" if claim["section"] == "programs" else "rules"].append(claim["id"])
+        if subfunction := detail.get("subfunction"):
+            group["subfunctions"].setdefault(subfunction, []).append(claim["id"])
     return sorted(groups.values(), key=lambda row: (row["name"] == "Functionality unresolved", row["name"].casefold()))
+
+
+def feature_associations(features, traces, inventory, claims=()):
+    """Link independently reviewed semantic associations with precise source support."""
+    groups = {ident: feature["id"] for feature in features for ident in feature["units"] + feature["rules"]}
+    by_id = {claim["id"]: claim for claim in claims}
+    programs = {path for path, entry in inventory.items() if entry["kind"] in PROGRAMS}
+    by_member = defaultdict(lambda: defaultdict(list))
+    for trace in traces:
+        if trace["claim_id"] not in groups:
+            continue
+        for ref in trace["evidence"]:
+            if ref["path"] in programs and ref["verification"] == "verified snapshot":
+                by_member[ref["path"]][trace["section"]].append((trace["claim_id"], ref))
+    pairs = defaultdict(set)
+    for path, sections in by_member.items():
+        for program, unit_ref in sections["programs"]:
+            for rule, rule_ref in sections["rules"]:
+                if unit_ref["sha256"] != rule_ref["sha256"] or program not in by_id or rule not in by_id:
+                    continue
+                unit, decision = by_id[program], by_id[rule]
+                explicitly_related = feature_key(unit.get("heading")) in {
+                    feature_key(title) for title in (decision.get("detail") or {}).get("related_unit_headings", [])}
+                for u in unit_ref.get("locations", []):
+                    for r in rule_ref.get("locations", []):
+                        if u["role"] != "direct" or r["role"] != "direct":
+                            continue
+                        start, end = max(u["start"], r["start"]), min(u["end"], r["end"])
+                        if start <= end and (explicitly_related or groups[program] == groups[rule]):
+                            pairs[program, rule].add((path, start, end))
+    return [{"program": program, "rule": rule,
+             "source": [{"path": path, "start": start, "end": end} for path, start, end in sorted(refs)]}
+            for (program, rule), refs in sorted(pairs.items())]
 
 
 def related_claims(traceability, sections):

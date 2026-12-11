@@ -17,3 +17,5 @@ ACCOUNT contains ACCTID (character, length 12), the lookup key. BALANCE is packe
 ## Section acceptance
 
 Show native declaration sizes, precision, scale and exact excerpts. Report inheritance provenance, qualification and consumer lineage. Do not assume storage offsets.
+
+Maintenance requirements: Describe field formats, positions, validation, transformations, consuming program, destination and error handling when sourced. Treat unresolved offsets and encoding separately.

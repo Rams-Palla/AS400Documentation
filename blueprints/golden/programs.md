@@ -17,3 +17,5 @@ Load account details. The inquiry accepts an account identifier and reads the ac
 ## Section acceptance
 
 Explain cohesive functional units, declared parameters, processing sequence, side effects, data access and errors. Use RPG, CL or COBOL terms as applicable.
+
+Maintenance requirements: Consolidate findings for the same executable member into an ordered entry-to-exit walkthrough. Describe callers, inputs, validations, dispatch, calculations, data changes, outputs, codes and transaction boundaries. Cross-reference business rules. Do not treat an interface declaration as a call.

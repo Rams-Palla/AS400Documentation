@@ -44,7 +44,7 @@ class SourceEvidence:
 
     def _spans(self, path):
         lines = self.lines(path)
-        redacted = tuple(redact_lines(lines))
+        redacted = tuple(redact_lines(lines, structural=self.paths[path]["kind"] in PROGRAMS))
         records = []
         source_id = digest(path.encode())[:32]
 

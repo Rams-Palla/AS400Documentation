@@ -22,6 +22,7 @@ CL_PARAMETER = re.compile(r"\bVAR\(\s*(&[\w@$#]+)\s*\)", re.I)
 COBOL_FIELD = re.compile(rf"^\s*(?:0[1-9]|[1-4]\d|66|77|88)\s+({NAME})\b", re.I)
 COBOL_ENTRY = re.compile(rf"^\s*PROGRAM-ID\.\s*({NAME})\b", re.I)
 COBOL_SECTION = re.compile(rf"^\s*({NAME})\s+SECTION\.", re.I)
+COBOL_PICTURE = re.compile(rf"^\s*\d{{2}}\s+({NAME})\s+PIC(?:TURE)?\s+(?:IS\s+)?([^\s.]+)", re.I)
 MESSAGE = re.compile(r"\b(?:MSGID|MSGID\()\s*\(?\s*((?:CPF|MCH|RNX|SQL|CEE)[0-9A-Z]{4})\b", re.I)
 
 
@@ -51,13 +52,38 @@ def code_lines(lines, kind):
         yield number, re.split(r"\s+//", text, maxsplit=1)[0]
 
 
+def declaration_lines(lines, kind):
+    """Split free-form RPG interface statements without losing declaration line numbers."""
+    active = False
+    pending = []
+    for number, text in code_lines(lines, kind):
+        if kind not in RPG or not (active or re.match(r"^DCL-(?:PR|PI)\b", text, re.I)):
+            yield number, text
+            continue
+        active = True
+        for piece in re.findall(r"(?:(?:'[^']*(?:''[^']*)*')|[^;'\r\n])+;?|;", text):
+            pending.append((number, piece.strip()))
+            if not piece.endswith(";"):
+                continue
+            statement = " ".join(part for _, part in pending)
+            yield pending[0][0], statement
+            pending = []
+            if re.match(r"^END-(?:PR|PI)\b", statement, re.I):
+                active = False
+
+
 def member_declarations(member, lines, layouts):
     symbols, contracts, operations = [], [], []
     active = None
     cl_parameters = {}
     procedure = member["member"]
     kind = member["kind"]
-    for number, text in code_lines(lines, kind):
+    declarations = iter(declaration_lines(lines, kind))
+    for number, text in declarations:
+        if kind == "COBOL" and re.match(r"^PROCEDURE\s+DIVISION\b", text, re.I):
+            # A division header ends with a period, including fixed-format continuations.
+            while "." not in text and (continuation := next(declarations, None)):
+                text += " " + continuation[1]
         if kind in RPG:
             if match := RPG_DECL.match(text):
                 declaration, name, details = match.groups()
@@ -110,9 +136,14 @@ def member_declarations(member, lines, layouts):
                 entry = symbol(member["member"], "Procedure division", number)
                 symbols.append(entry)
                 declaration = re.split(r"\b(?:RETURNING|GIVING)\b", using[1], maxsplit=1, flags=re.I)
-                parameters = [{"name": name.upper(), "line": number, "type": None, "passing": None, "direction": None}
-                              for name in re.findall(NAME, declaration[0], re.I)
-                              if name.upper() not in {"BY", "REFERENCE", "CONTENT", "VALUE", "OPTIONAL"}]
+                parameters = []
+                passing = "By reference"
+                for name in re.findall(NAME, declaration[0].upper()):
+                    if name in {"REFERENCE", "CONTENT", "VALUE"}:
+                        passing = "By " + name.lower()
+                    elif name not in {"BY", "OPTIONAL"}:
+                        parameters.append({"name": name, "line": number, "type": None,
+                                           "passing": passing, "direction": None})
                 contracts.append({"symbol": entry["id"], "name": member["member"], "kind": "COBOL program entry",
                                   "line": number, "returns": declaration[1].strip() if len(declaration) > 1 else None,
                                   "parameters": parameters})
@@ -126,6 +157,37 @@ def member_declarations(member, lines, layouts):
         symbols.append(record)
         symbols.extend(symbol(field["name"], f'Field in {layout["name"]}', field["line"]) for field in layout["fields"])
     return sorted(symbols, key=lambda row: (row["line"], row["name"], row["kind"])), contracts, operations
+
+
+def complete_cobol_contracts(member, snapshot, copybooks, anchors):
+    path = member["path"]
+    declarations = defaultdict(set)
+    for source in dict.fromkeys([path, *copybooks]):
+        for line, text in code_lines(snapshot.lines(source), "COBOL"):
+            if match := COBOL_PICTURE.match(text):
+                declarations[match[1].upper()].add((source, line, "PIC " + match[2].upper()))
+    lines = list(code_lines(snapshot.lines(path), "COBOL"))
+    for contract in member["contracts"]:
+        if contract["kind"] != "COBOL program entry":
+            continue
+        for param in contract["parameters"]:
+            candidates = declarations[param["name"]]
+            if len(candidates) == 1:
+                source, line, picture = next(iter(candidates))
+                param.update(type=picture, declaration_path=source, declaration_line=line)
+                anchors[source].add(line)
+            variable = r"(?<![\w-])" + re.escape(param["name"]) + r"(?![\w-])"
+            uses = [(line, text) for line, text in lines if line > contract["line"] and
+                    not text.startswith(("ENTRY ", "PROCEDURE ")) and re.search(variable, text, re.I)]
+            writes = [line for line, text in uses if re.search(r"(?:\b(?:MOVE|SET)\b.*\bTO\s+|\bCOMPUTE\s+)"
+                                                              + variable, text, re.I)]
+            reads = [line for line, text in uses if re.search(r"\b(?:IF|WHEN|EVALUATE)\s+.*?" + variable,
+                                                              re.split(r"\b(?:MOVE|COMPUTE|SET)\b", text, 1, flags=re.I)[0], re.I)
+                     or re.search(r"\bMOVE\s+" + variable + r"\s+TO\b", text, re.I)]
+            if writes or reads:
+                param["direction"] = "Read/write observed" if writes and reads else "Written" if writes else "Read"
+                param["usage_lines"] = sorted(set(writes + reads))
+                anchors[path].update(param["usage_lines"])
 
 
 def reachable(seen_from, links):
@@ -173,6 +235,8 @@ def build_reference(doc, snapshot):
         label = edge["category"]
         relationship = {"from": path, "to": target, "target": edge["target"], "type": label,
                         "line": edge["start"], "resolution": edge["resolution"], "claim": edge.get("claim_id")}
+        if edge.get("declaration"):
+            relationship["declaration"] = edge["declaration"]
         if snapshot and path in snapshot.paths and 1 <= edge["start"] <= members[path]["line_count"]:
             anchors[path].add(edge["start"])
         members[path]["outgoing"].append(relationship)
@@ -180,6 +244,14 @@ def build_reference(doc, snapshot):
             members[target]["incoming"].append(relationship)
             upstream[target].add(path)
     for path, member in members.items():
+        included = {edge["to"] for edge in member["outgoing"] if edge["type"] == "copybook" and edge["to"] in members}
+        member["included_contracts"] = [{"path": source, "name": contract["name"],
+                                        "symbol": contract["symbol"], "line": contract["line"]}
+                                       for source in sorted(included) for contract in members[source]["contracts"]]
+        if snapshot and member["kind"] == "COBOL" and path in snapshot.paths:
+            includes = [edge["to"] for edge in member["outgoing"] if edge["type"] == "copybook"
+                        and edge["to"] in snapshot.paths]
+            complete_cobol_contracts(member, snapshot, includes, anchors)
         member["impact"] = reachable(path, upstream)
         claims = [claim for affected in [path, *member["impact"]] for claim in by_path[affected]]
         linked_features = {features[claim["id"]]["id"]: features[claim["id"]]
@@ -196,12 +268,12 @@ CL_ARGUMENT = re.compile(r"'(?:[^']|'')*'|&[\w@$#]+|[-+]?\d+(?:\.\d+)?")
 
 
 def compare_signatures(members, snapshot):
-    """Compare only simple CL calls with one fully extracted entry contract."""
+    """Compare simple CL and resolved RPG calls against one entry contract."""
     findings = []
     if not snapshot:
         return findings
     for path, member in members.items():
-        if member["kind"] != "CL" or path not in snapshot.paths:
+        if member["kind"] not in RPG | {"CL"} or path not in snapshot.paths:
             continue
         lines = snapshot.lines(path)
         for edge in member["outgoing"]:
@@ -213,13 +285,24 @@ def compare_signatures(members, snapshot):
             if len(contracts) != 1:
                 continue
             number = edge["line"]
-            if not 1 <= number <= len(lines) or not (call := CL_CALL.fullmatch(lines[number - 1])):
+            if not 1 <= number <= len(lines):
                 continue
-            params = call[1] or ""
-            if CL_ARGUMENT.sub("", params).strip():
+            text = lines[number - 1]
+            if member["kind"] == "CL":
+                call = CL_CALL.fullmatch(text)
+                if not call or CL_ARGUMENT.sub("", call[1] or "").strip():
+                    continue
+                supplied = len(CL_ARGUMENT.findall(call[1] or ""))
+            elif declaration := edge.get("declaration"):
+                signature = next((contract for contract in members.get(declaration["path"], {}).get("contracts", [])
+                                  if contract["line"] == declaration["line"]), None)
+                call = re.search(rf'\b{re.escape(signature["name"])}\s*\(([^()]*)\)', text, re.I) if signature else None
+                if not call:
+                    continue
+                supplied = len(call[1].split(":")) if call[1].strip() else 0
+            else:
                 continue
             expected = len(contracts[0]["parameters"])
-            supplied = len(CL_ARGUMENT.findall(params))
             if expected != supplied:
                 findings.append({"caller": path, "line": number, "callee": edge["to"],
                                  "declaration_line": contracts[0]["line"], "supplied": supplied,

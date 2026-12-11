@@ -4,7 +4,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from app.assembly import assemble, package, validate_links
+from app.assembly import assemble, package, source_asset, validate_links
 from app import agents
 from app.discovery import discover
 from app.maintenance import build_reference, compare_signatures
@@ -96,6 +96,103 @@ def test_manual_catalog_and_bundle_manifest(snapshot):
         assert b"sample-payment-id" not in all_text and b"secret-demo-value" not in all_text
     with pytest.raises(ValueError, match="Broken documentation link"):
         validate_links({"index.html": b'<a href="#missing">Broken</a>'})
+
+
+def test_business_function_navigation_requires_semantics_and_precise_source_overlap(snapshot):
+    discovery, sources = snapshot
+    program = "LIB/DEMO.RPGLE"
+    first, second = sources.spans(program)
+    copybook, = sources.spans("LIB/FORMAT.CPY")
+    claims = [
+        {"id": ident, "section": section, "feature": feature, "heading": title, "text": title,
+         "certainty": "observed", "evidence": evidence}
+        for ident, section, feature, title, evidence in [
+            ("PROGRAM", "programs", "Store ledger record", "Write balance record", [first["id"], copybook["id"]]),
+            ("RULE", "rules", "Ledger balance maintenance", "Update when account is found", [first["id"]]),
+            ("OTHER", "rules", "Account setup", "Pass account identifier", [second["id"]]),
+            ("COPY", "rules", "Shared format", "Format amount", [copybook["id"]]),
+            ("NEARBY", "programs", "Unrelated operation", "Open the worker", [first["id"]]),
+            ("BLOCKED", "rules", "Unsupported relation", "Prevent duplicate updates", [first["id"]]),
+        ]
+    ]
+    for row in claims:
+        if row["id"] in {"PROGRAM", "RULE"}:
+            row["detail"] = {"evidence_locations": [
+                {"evidence_id": first["id"], "start": 5, "end": 8, "role": "direct"}],
+                "related_unit_headings": ["Write balance record"] if row["id"] == "RULE" else []}
+    review = {"issues": [{"claim_id": "BLOCKED", "severity": "blocking", "reason": "No evidence"}],
+              "gaps": [], "verdicts": [{"claim_id": row["id"], "status": "supported", "reason": "Source visible."}
+                                        for row in claims]}
+    doc = assemble({"name": "Ledger"}, discovery, {"claims": claims, "gaps": []}, review, sources)
+    assert doc["feature_associations"] == [
+        {"program": "PROGRAM", "rule": "RULE", "source": [{"path": program, "start": 5, "end": 8}]}
+    ]
+    with ZipFile(io.BytesIO(package(doc, sources))) as bundle:
+        page = bundle.read("index.html").decode()
+        assert 'id="business-function-source"' in page
+        assert '<h5>Related business rules</h5><ul><li><a href="#claim-RULE">' in page
+        assert '<h5>Related programs</h5><ul><li><a href="#claim-PROGRAM">' in page
+        assert f'href="{source_asset(program)}#L5"' in page
+        assert 'id="L5"' in bundle.read(source_asset(program)).decode()
+
+
+def test_maintenance_manual_for_independent_inventory_application():
+    payload = io.BytesIO()
+    caller = "WARE/PGM/QCLSRC/SHIFT.CLLE"
+    program = "WARE/PGM/QRPGLESRC/STOCK.SQLRPGLE"
+    cobol = "WARE/PGM/QCBLLESRC/SIZECHK.CBLLE"
+    copybook = "WARE/PGM/QCBLLESRC/SIZES.CPY"
+    record = "WARE/PGM/QCBLLESRC/INPUT.CPY"
+    ddl = "WARE/DATA/SQL/SCHEMA.SQL"
+    with ZipFile(payload, "w") as source:
+        source.writestr(caller, "PGM\nSBMJOB CMD(CALL PGM(STOCK))\nCALL PGM(STOCK)\nENDPGM\n")
+        source.writestr(program, "**free\nexec sql select I.QTY into :qty from ITEM I join BIN B on I.ID = B.ID;\n"
+                                   "if qty + incoming > maximum;\nstatus = 'NOCAPACITY';\nreturn;\nendif;\n"
+                                   "exec sql insert into BIN (ID) values (:ident);\nexec sql commit;\n")
+        source.writestr(ddl, "CREATE TABLE ITEM (ID INT PRIMARY KEY, QTY INT);\n"
+                              "CREATE TABLE BIN (ID INT REFERENCES ITEM (ID));\n")
+        source.writestr(cobol, "PROGRAM-ID. SIZECHK.\nLINKAGE SECTION.\nCOPY SIZES.\n"
+                               "PROCEDURE DIVISION USING IN-SIZE\nOUT-CODE.\n"
+                               "EVALUATE TRUE\nWHEN IN-SIZE < '00'\nMOVE 'BADSIZE' TO OUT-CODE.\n")
+        source.writestr(copybook, "01 IN-SIZE PIC X(2).\n01 OUT-CODE PIC X(10).\n")
+        source.writestr(record, "01 INPUT-RECORD.\n05 ITEM-ID PIC X(6).\n05 ITEM-QTY PIC 9(4).\n")
+        source.writestr("WARE/operations/OPS.md", "# Operations\nReview reconciliation totals before restarting the job.\n")
+    archive = payload.getvalue()
+    discovery = discover(archive)
+    snapshot = SourceEvidence(archive, discovery)
+    ref = snapshot.spans(program)[0]["id"]
+    claims = [{"id": "RULE", "section": "rules", "text": "NOCAPACITY is returned when the stock exceeds its limit.",
+               "evidence": [ref], "feature": "Stock placement", "heading": "Capacity check", "certainty": "observed"},
+              {"id": "WRONG-SQL", "section": "dependencies", "text": "Delete BIN.",
+               "evidence": [ref], "certainty": "observed"}]
+    reviewed_edge = {"claim_id": "WRONG-SQL", "path": program, "target": "BIN", "resolved": "",
+                     "start": 7, "category": "SQL delete", "evidence": [ref]}
+    verdicts = [{"claim_id": c["id"], "status": "supported", "reason": "Review fixture."} for c in claims]
+    doc = assemble({"name": "Warehouse"}, discovery, {"claims": claims, "gaps": [], "source_edges": [reviewed_edge]},
+                   {"issues": [], "gaps": [], "verdicts": verdicts}, snapshot)
+    model = doc["developer_maintenance"]
+    capacity = next(row for row in model["troubleshooting"] if row["code"] == "NOCAPACITY")
+    assert (capacity["line"], capacity["result_line"], capacity["rules"]) == (3, 4, ["RULE"])
+    assert capacity["calculator"]["limit"] == "maximum"
+    assert model["programs"][program]["transaction_sites"] == [{"line": 8, "operation": "COMMIT"}]
+    assert model["batch_flows"][0]["steps"][0]["command"] == "Submit"
+    flat = next(row for row in doc["record_layouts"] if row["path"] == record)
+    assert flat["display_length"] == 10
+    assert [field["character_positions"] for field in flat["fields"]] == [[1, 6], [7, 10]]
+    assert {relation["type"] for relation in model["database"]["relationships"]} == {
+        "observed SQL comparison", "declared SQL foreign key"}
+    assert not any(row["claim_id"] == "WRONG-SQL" for row in doc["traceability"])
+    assert any("SQL operation or target" in row["reason"] for row in doc["risk_register"])
+    with ZipFile(io.BytesIO(package(doc, snapshot))) as bundle:
+        data = json.loads(bundle.read("documentation.json"))
+        member = next(row for row in data["maintenance"]["members"] if row["path"] == cobol)
+        params = member["contracts"][0]["parameters"]
+        assert [(p["name"], p["type"]) for p in params] == [("IN-SIZE", "PIC X(2)"), ("OUT-CODE", "PIC X(10)")]
+        assert all(p["declaration_path"] == copybook for p in params)
+        html = bundle.read("maintenance/troubleshooting.html").decode()
+        assert f'id="{capacity["id"]}"' in html and "Illustrative calculation" in html
+        assert "Review reconciliation totals" in bundle.read("maintenance/operations.html").decode()
+        assert "logical-data.dot" in bundle.namelist()
 
 
 def test_hybrid_preserves_static_edges_and_keeps_distinct_reviewed_findings(snapshot):

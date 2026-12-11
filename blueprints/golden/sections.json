@@ -1,77 +1,77 @@
 [
   {
     "id": "overview",
-    "title": "Executive application overview",
-    "scope": "Purpose, actors, entry points and major operations."
+    "title": "Application Overview and Business Functionality",
+    "scope": "Explain purpose, actors, entry points, business capabilities and lifecycle, application boundaries, and known limitations. Use operational notes as source evidence. Exclude declarations, seed data and generic observations."
   },
   {
     "id": "inventory",
-    "title": "Application and component inventory",
-    "scope": "Member identity, source area, language, counts and hashes."
+    "title": "Application and Component Inventory",
+    "scope": "Explain business purpose and intended compiled objects or libraries only where declarations establish them. Distinguish export identity, intended configuration, and verified deployment."
   },
   {
     "id": "architecture",
-    "title": "Current-state architecture",
-    "scope": "Components, boundaries and directed interactions."
+    "title": "Current-State Application Architecture",
+    "scope": "Describe boundaries and responsibilities. Describe separate interactive, batch, data and integration journeys, entry points, external contracts and control flow. Link detailed object dependencies."
   },
   {
     "id": "programs",
-    "title": "Program, module and class documentation",
-    "scope": "Entry points, inputs, procedures, returns and side effects."
+    "title": "Programs, Procedures and Application Objects",
+    "scope": "Consolidate findings for the same executable member into an ordered entry-to-exit walkthrough. Describe callers, inputs, validations, dispatch, calculations, data changes, outputs, codes and transaction boundaries. Cross-reference business rules. Do not treat an interface declaration as a call."
   },
   {
     "id": "rules",
-    "title": "Business rules and processing logic",
-    "scope": "Conditions, calculation, action, outcome and error paths."
+    "title": "Business Rules and Processing Logic",
+    "scope": "Write rules by business capability, with actor or precondition, calculation or precedence, success path, failure path and return code, data impact and source. Describe inclusive and exclusive boundaries precisely. Keep technical initialization, build, and concurrency controls outside business rules."
   },
   {
     "id": "structures",
-    "title": "Data structure and interface analysis",
-    "scope": "Records, copybooks, parameters, layout and encoding."
+    "title": "Data Structures and Field Lineage",
+    "scope": "Describe field formats, positions, validation, transformations, consuming program, destination and error handling when sourced. Treat unresolved offsets and encoding separately."
   },
   {
     "id": "database",
-    "title": "Database and data model",
-    "scope": "Fields, keys, files, database operations and relationships."
+    "title": "Database and Data Model",
+    "scope": "Describe logical business entities, keys, join fields, cardinality where established, logical access paths, financial/data dependencies and change impact. Explain program-enforced rules separately from database constraints. Verify each CRUD target and operation at the statement."
   },
   {
     "id": "dependencies",
-    "title": "Dependencies and cross-references",
-    "scope": "Calls, includes, data access and resolution status."
+    "title": "Dependencies and Change Impact Analysis",
+    "scope": "Describe consequences and potential affected objects, callers, interfaces, and fields. Distinguish actual calls, prototypes, builds, inferred relationships, and runtime bindings."
   },
   {
     "id": "batch",
-    "title": "Batch jobs and workflows",
-    "scope": "Submission, control flow, ordered program steps and failure handling."
+    "title": "Batch Jobs, Workflows and Recovery",
+    "scope": "Describe job submission, actual call order, selection, each step, error propagation, commits, rollback, receipts/checkpoints, counters and restart evidence. Include safe reconciliation and recovery from approved operational notes. Keep seed loading in an initialization subsection. Never infer restart safety from COMMIT alone."
   },
   {
     "id": "interfaces",
-    "title": "Interfaces and integrations",
-    "scope": "File and program boundaries, protocols and evidence limitations."
+    "title": "Interfaces and Integration Contracts",
+    "scope": "Describe inbound/outbound lengths and encoding, conversion, validation and failures, record mapping and complete program signatures. Cite parameter order, type and direction from both caller and callee where available. Keep configuration storage out of external interfaces."
   },
   {
     "id": "screens",
-    "title": "UI and screen flows",
-    "scope": "5250 records, formats, keys, labels and interaction."
+    "title": "UI and Screen Processing",
+    "scope": "Trace menu actions to screens, fields, validation, database behavior, messages and backend calls. DDS O means output-only, not optional. Identify native display behavior requiring verification."
   },
   {
     "id": "security",
-    "title": "Security and configuration",
-    "scope": "Source-observed authorization, library, commit and configuration settings."
+    "title": "Security and Runtime Configuration",
+    "scope": "Separate application authorization, approval controls and identities from IBM i profiles, effective object authority, libraries, activation and commitment control, overrides and trusted inbound settings. Treat source directives as intended configuration."
   },
   {
     "id": "risks",
-    "title": "Technical risks and unresolved items",
-    "scope": "Unresolved dependencies, runtime verification and export gaps."
+    "title": "Technical Risks and Unresolved Items",
+    "scope": "Group risks by root cause, component and maintenance impact. Identify not applicable, explicitly not implemented, not found in export, and runtime verification as separate statuses."
   },
   {
     "id": "traceability",
-    "title": "Source-to-documentation traceability",
-    "scope": "Map each claim to path, line range, evidence ID and hash."
+    "title": "Source-to-Documentation Traceability",
+    "scope": "Use the smallest supplied evidence ranges that establish behavior. Distinguish direct evidence from context. Verify each outcome against the specific operation rather than nearby lines."
   },
   {
     "id": "quality",
-    "title": "Coverage and quality report",
-    "scope": "File and phase counts, citation quality and review signals."
+    "title": "Documentation Coverage and Quality",
+    "scope": "Lead with maintenance readiness and evidence gaps. Distinguish citation integrity, coverage, retention, semantic accuracy and scenario readiness. Never infer SME approval or runtime verification."
   }
 ]

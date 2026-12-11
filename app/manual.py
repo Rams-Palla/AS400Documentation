@@ -1,14 +1,24 @@
 """Deterministic projections for the maintenance manual and quality gates."""
+import os
 import re
 from collections import Counter, defaultdict
 from bisect import bisect_right
 
-from .catalog import DATABASE_KINDS
+from .catalog import DATABASE_KINDS, blank_sql_literals, declared_build_targets, mask_sql_comments, sql_items
 from .store import digest
 
 SECRET = re.compile(r"""(?i)(\b(?:password|passwd|pwd|api[_-]?key|access[_-]?token|client[_-]?secret|accountkey)\s*(?:[:=]|\()\s*)(?:"[^"]*"|'[^']*'|[^\s;,)>]+)""")
 AUTH = re.compile(r"(?i)(\bAuthorization\s*[:=]\s*Bearer\s+)\S+")
+EMAIL = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
+FORMATTED_ID = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
 INSERT = re.compile(r"(?i)(\bINSERT\s+INTO\b.*?\bVALUES\s*)\(.*", re.S)
+EMBEDDED_INSERT = re.compile(r"\bEXEC\s+SQL\s+INSERT\s+INTO\b", re.I)
+SQL_VALUES = re.compile(r"\bVALUES\s*(?=\()", re.I)
+SQL_TOKEN = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|:[A-Za-z_][\w.$#@]*|"
+                       r"\d+(?:\.\d+)?(?:E[+-]?\d+)?|[\w@$#]+|[^\w\s]", re.I)
+VALUE_WORDS = {"CAST", "COALESCE", "DECIMAL", "DATE", "TIME", "TIMESTAMP", "NULL", "DEFAULT",
+               "CURRENT", "USER", "WITH", "ZONE", "SUBSTR", "SUBSTRING", "TRIM", "CHAR", "VARCHAR",
+               "INTEGER", "SMALLINT", "BIGINT", "GRAPHIC", "UPPER", "LOWER", "ROUND", "REPLACE"}
 ENV_SECRET = re.compile(r"(?i)(\bENVVAR\(\s*['\"]?(?:password|passwd|pwd|api[_-]?key|access[_-]?token|client[_-]?secret)['\"]?\s*\).*?\bVALUE\s*\(\s*)(?:'[^']*'|\"[^\"]*\"|[^)]+)")
 RPG_ACCESS = re.compile(r"^\s*(CHAIN|READ|READE|READP|SETLL|WRITE|UPDATE|DELETE|EXFMT)\s*(?:\([^)]*\))?\s+([^;]+);", re.I)
 FILE_USE = re.compile(r"^\s*DCL-F\s+([\w@$#]+)", re.I)
@@ -22,31 +32,76 @@ SQL_FROM = re.compile(r"\b(?:FROM|JOIN)\s+((?:[\w@$#]+[./])?[\w@$#]+)(?:\s+(?:AS
 CRUD = {"CHAIN": "read", "READ": "read", "READE": "read", "READP": "read", "SETLL": "position",
         "WRITE": "create", "UPDATE": "update", "DELETE": "delete", "EXFMT": "display",
         "SQL read": "read", "SQL insert": "create", "SQL update": "update", "SQL delete": "delete"}
+SQL_TARGETS = {
+    "SQL read": r"\b(?:FROM|JOIN)\s+",
+    "SQL insert": r"\b(?:INSERT|MERGE)\s+INTO\s+",
+    "SQL update": r"\bUPDATE\s+",
+    "SQL delete": r"\bDELETE\s+FROM\s+",
+}
+SQL_OBJECT = r'(?:"[^"]+"|[\w@$#]+)(?:\s*[./]\s*(?:"[^"]+"|[\w@$#]+))?'
+
+
+def normalized_target(target):
+    return re.sub(r'[\s"]+', "", target).upper().replace("/", ".")
 
 
 def redact_text(value):
     value = SECRET.sub(r"\1[redacted]", value)
     value = AUTH.sub(r"\1[redacted]", value)
     value = ENV_SECRET.sub(r"\1[redacted]", value)
-    return INSERT.sub(r"\1([data payload redacted])", value)
+    return INSERT.sub(r"\1([data payload redacted])", redact_identifiers(value))
 
 
-def redact_lines(lines):
-    """Project data values without changing original line coordinates."""
-    pending_insert = in_values = False
-    for line in lines:
-        if re.match(r"^\s*INSERT\s+INTO\b", line, re.I):
-            pending_insert = True
-        if in_values:
-            projected = "[data payload redacted]"
-        elif pending_insert and (values := re.search(r"\bVALUES\s*\(?", line, re.I)):
-            projected = redact_text(line[:values.end()].rstrip(" (") + " ([data payload redacted])")
-            in_values = True
-        else:
-            projected = redact_text(line)
-        if ";" in line:
-            pending_insert = in_values = False
-        yield projected
+def redact_identifiers(value):
+    return FORMATTED_ID.sub("[identifier redacted]", EMAIL.sub("[email redacted]", value))
+
+
+def projected_values(text, *, structural):
+    """Retain parameterized SQL structure while masking literals without approved shapes."""
+    without_literals = re.sub(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"", "", text)
+    if not structural or "'" in without_literals or '"' in without_literals or not re.search(
+            r"(?<!:):[A-Za-z_]", without_literals):
+        return re.sub(r"[^\r\n]+", "[data payload redacted]", text)
+
+    def project(match):
+        value = match[0]
+        if value.startswith(":") or value.upper() in VALUE_WORDS or value in "(),+-*/%":
+            return value
+        if re.fullmatch(r"'(?:[A-Z]|0{4,12})'|[0-9]{1,3}", value):
+            return value
+        if value[0:1] in {"'", '"'}:
+            return "[text literal redacted]"
+        if value.isdecimal():
+            return "[numeric literal redacted]"
+        return "[expression token redacted]"
+
+    return SQL_TOKEN.sub(project, text)
+
+
+def redact_lines(lines, *, structural=False):
+    """Project SQL and unrelated secrets without changing original line coordinates."""
+    policy = os.getenv("IBMI_SQL_EVIDENCE_POLICY", "structured")
+    if policy not in {"structured", "conservative"}:
+        raise ValueError("IBMI_SQL_EVIDENCE_POLICY must be structured or conservative.")
+    structural = structural and policy == "structured"
+    original = "\n".join(lines)
+    # A quoted semicolon does not terminate a VALUES statement.
+    pattern = re.compile(r"\bINSERT\s+INTO\b(?:'(?:[^']|'')*(?:'|\Z)|[^;'])*(?=;|\Z)", re.I)
+
+    def project(match):
+        contents = match[0]
+        values = SQL_VALUES.search(contents)
+        if values is None:
+            return contents
+        start = original.rfind("\n", 0, match.start()) + 1
+        embedded = structural and EMBEDDED_INSERT.search(original[start:match.start()] + "INSERT INTO") is not None
+        return contents[:values.end()] + projected_values(contents[values.end():], structural=embedded)
+
+    source = pattern.sub(project, original)
+    for line in source.split("\n") if lines else ():
+        line = SECRET.sub(r"\1[redacted]", line)
+        line = AUTH.sub(r"\1[redacted]", line)
+        yield redact_identifiers(ENV_SECRET.sub(r"\1[redacted]", line))
 
 
 def redact_record(value):
@@ -85,10 +140,40 @@ def reconcile_edges(discovery, reviewed, snapshot):
     base = {}
     candidates = defaultdict(list)
     checked = {}
+    sql_sites = {}
+    source_lines = {}
+    build_aliases = defaultdict(set)
+    for declaration in declared_build_targets(snapshot):
+        if declaration["library"] and declaration["source_path"]:
+            build_aliases[declaration["library"] + "." + declaration["object"]].add(declaration["source_path"])
+
+    def resolve_intended_target(row):
+        matches = build_aliases[normalized_target(row["target"])]
+        if row["resolved"] or len(matches) != 1:
+            return
+        target = next(iter(matches))
+        if row["category"] in {"program call", "program invocation", "program prototype"} and snapshot.paths[target]["kind"] in {
+                "RPG", "RPGLE", "SQLRPGLE", "COBOL", "CL"}:
+            row.update(resolved=target, resolution="export candidate", resolution_basis="intended build target")
+
+    def operation_lines(path, category, target):
+        if path not in sql_sites:
+            source = blank_sql_literals(mask_sql_comments("\n".join(source_lines[path])))
+            starts = [0, *(m.end() for m in re.finditer("\n", source))]
+            sites = defaultdict(set)
+            for operation, pattern in SQL_TARGETS.items():
+                for match in re.finditer(pattern + f"({SQL_OBJECT})", source, re.I):
+                    if operation == "SQL update" and not re.match(r"\s+SET\b", source[match.end():], re.I):
+                        continue
+                    if operation == "SQL read" and re.search(r"\bDELETE\s*$", source[max(0, match.start()-35):match.start()], re.I):
+                        continue
+                    sites[operation, normalized_target(match[1])].add(bisect_right(starts, match.start()))
+            sql_sites[path] = sites
+        return sql_sites[path].get((category, normalized_target(target)), ())
 
     def signature(edge):
         category = "program" if edge["category"] in {"program call", "program invocation"} else edge["category"]
-        return edge["path"], category, re.sub(r"\s+", "", edge["target"]).upper()
+        return edge["path"], category, normalized_target(edge["target"])
 
     for edge in discovery["edges"]:
         path = edge["path"]
@@ -96,15 +181,36 @@ def reconcile_edges(discovery, reviewed, snapshot):
         if not fact or path not in snapshot.paths:
             continue
         if path not in checked:
-            checked[path] = len(snapshot.lines(path))
+            source_lines[path] = snapshot.lines(path)
+            checked[path] = len(source_lines[path])
         if fact["path"] != path or fact["start"] != edge["start"] or not 1 <= edge["start"] <= checked[path]:
             continue
+        if edge["category"] in SQL_TARGETS and edge["start"] not in operation_lines(path, edge["category"], edge["target"]):
+            continue
         row = {**edge, "provenance": "deterministic declaration", "evidence": [edge["id"]]}
+        if edge["category"] == "program call" and re.match(r"\s*DCL-PR\b", source_lines[path][edge["start"] - 1], re.I):
+            row["category"] = "program prototype"
+        resolve_intended_target(row)
         base[edge["id"]] = row
-        candidates[signature(edge)].append(row)
+        candidates[signature(row)].append(row)
     extras = []
     for edge in reviewed:
+        path = edge["path"]
+        if path not in source_lines:
+            if path not in snapshot.paths:
+                continue
+            source_lines[path] = snapshot.lines(path)
         spans = [snapshot.resolve(key) for key in edge.get("evidence", [])]
+        if edge["category"] in SQL_TARGETS:
+            locations = sorted(line for line in operation_lines(edge["path"], edge["category"], edge["target"])
+                               if any(span and span["path"] == edge["path"] and span["start"] <= line <= span["end"]
+                                      for span in spans))
+            if len(locations) != 1:
+                continue
+            edge = {**edge, "start": locations[0]}
+        if edge["category"] in {"program call", "program invocation"} and 1 <= edge["start"] <= len(source_lines[path]):
+            if re.match(r"\s*DCL-PR\b", source_lines[path][edge["start"] - 1], re.I):
+                edge = {**edge, "category": "program prototype"}
         matches = [row for row in candidates[signature(edge)]
                    if any(span and span["path"] == row["path"] and span["start"] <= row["start"] <= span["end"]
                           for span in spans)]
@@ -114,8 +220,21 @@ def reconcile_edges(discovery, reviewed, snapshot):
                 row["evidence"] = list(dict.fromkeys([*row["evidence"], *edge.get("evidence", [])]))
                 row.setdefault("supporting_claims", []).append(edge["claim_id"])
                 continue
-        extras.append({**edge, "provenance": "reviewed agent finding"})
-    return [*base.values(), *extras]
+        row = {**edge, "provenance": "reviewed agent finding"}
+        resolve_intended_target(row)
+        extras.append(row)
+    deduplicated = {}
+    for row in [*base.values(), *extras]:
+        key = (signature(row), row["start"], row["resolved"])
+        current = deduplicated.setdefault(key, row)
+        if current is not row:
+            current["evidence"] = list(dict.fromkeys([*current["evidence"], *row["evidence"]]))
+            claims = [*current.get("supporting_claims", []), *row.get("supporting_claims", [])]
+            if row.get("claim_id"):
+                claims.append(row["claim_id"])
+            if claims:
+                current["supporting_claims"] = list(dict.fromkeys(claims))
+    return list(deduplicated.values())
 
 
 def sql_projection(path, lines, database):
@@ -177,6 +296,35 @@ def sql_projection(path, lines, database):
                        "destination": host[1].upper()}
 
 
+def sql_write_bindings(path, lines, database):
+    """Associate host bindings with named or provably positional exported columns."""
+    source = mask_sql_comments("\n".join(lines))
+    pattern = re.compile(rf"\bINSERT\s+INTO\s+({SQL_OBJECT})\s*(?:\(([^;()]+)\)\s*)?VALUES\s*\(", re.I)
+    masked = blank_sql_literals(source)
+    for match in pattern.finditer(masked):
+        candidates = database.get(normalized_target(match[1]), ())
+        if len(candidates) != 1:
+            continue
+        layout = candidates[0]
+        declared = {normalized_target(field["name"]): field for field in layout["fields"]}
+        names = [normalized_target(name) for name in match[2].split(",")] if match[2] else list(declared)
+        values = list(sql_items(source, match.end()))
+        if len(values) != len(names) or not all(name in declared for name in names):
+            continue
+        if re.match(r"\s*,", source[values[-1][1] + len(values[-1][0]) + 1:]) if values else False:
+            continue
+        for name, (expression, offset) in zip(names, values, strict=True):
+            variables = list(dict.fromkeys(re.findall(r":([\w@$#]+)", blank_sql_literals(expression), re.I)))
+            if not variables:
+                continue
+            field = declared[name]
+            yield {"program": path, "line": source.count("\n", 0, offset) + 1,
+                   "field": name, "layout": layout["id"], "origin": layout["path"],
+                   "declaration_line": field["line"], "flow": "SQL bind to stored column",
+                   "destination": f'{layout["name"]}.{name}', "input_variables": [item.upper() for item in variables],
+                   "basis": "explicit columns" if match[2] else "exported record order; runtime schema unverified"}
+
+
 def source_references(doc, snapshot):
     """Resolve only named file/record targets and keep exact call-site line numbers."""
     if snapshot is None:
@@ -201,6 +349,7 @@ def source_references(doc, snapshot):
         lines = snapshot.lines(path)
         if row["kind"] == "SQLRPGLE":
             fields.extend(sql_projection(path, lines, database))
+            fields.extend(sql_write_bindings(path, lines, database))
         if row["kind"] == "Display file":
             keys = [{"command": key + number, "indicator": body.split()[0] if body.split() else None, "line": line}
                     for line, text in enumerate(lines, 1) if text[6:7] != "*"
@@ -297,6 +446,39 @@ def risk_register(doc, rejected, provenance):
     return list(entries.values())
 
 
+def consolidate_risks(rows, features):
+    by_claim = {ident: feature["name"] for feature in features
+                for ident in [*feature["rules"], *feature["units"]]}
+    severity_order = {"critical": 0, "blocking": 0, "high": 1, "medium": 2, "low": 3}
+    groups = {}
+    for row in rows:
+        reason = row["reason"].casefold()
+        cause = next((title for title, pattern in (
+            ("Redacted or inaccessible evidence", r"redact|sensitive|omitt"),
+            ("Unknown object binding", r"ambigu|unresolved|binding"),
+            ("Missing or imprecise citation", r"citat|span|line range|evidence ident"),
+            ("Unsupported or incomplete interpretation", r"unsupported|contradict|qualified|verdict|cannot confirm"),
+            ("Coverage or scope gap", r"missing|no source|incomplete|not found"),
+        ) if re.search(pattern, reason)), row["category"])
+        key = (row["category"], cause, row["impact"], row["action"])
+        group = groups.setdefault(key, {"category": row["category"], "cause": cause, "impact": row["impact"],
+            "action": row["action"], "severity": row["severity"], "details": [], "components": set(),
+            "functions": set(), "owner_roles": set(), "evidence": [], "status": "open"})
+        if severity_order.get(row["severity"], 4) < severity_order.get(group["severity"], 4):
+            group["severity"] = row["severity"]
+        group["details"].append(row["id"])
+        group["owner_roles"].add(row["owner_role"])
+        if row["component"]:
+            group["components"].add(row["component"])
+            if row["component"] in by_claim:
+                group["functions"].add(by_claim[row["component"]])
+        group["components"].update(ref["path"] for ref in row["evidence"])
+        group["evidence"].extend(ref for ref in row["evidence"] if ref not in group["evidence"])
+    return [{**group, **{key: sorted(group[key]) for key in ("components", "functions", "owner_roles")}}
+            for group in sorted(groups.values(), key=lambda row: (
+                severity_order.get(row["severity"], 4), -len(row["details"]), row["cause"]))]
+
+
 def quality_gates(candidate_count, retained, verified, inventory, eligible, analyzed, grading):
     def gate(num, den, target, method):
         return {"status": ("PASS" if num / den >= target else "FAIL") if den else "NOT APPLICABLE",
@@ -319,7 +501,11 @@ def quality_gates(candidate_count, retained, verified, inventory, eligible, anal
         ("field_declaration_accuracy", .99, "Independent field declaration reference"),
         ("critical_rule_omissions", 0, "Agreed critical business scenarios"),
         ("critical_sme_findings_resolved", 1, "Revision-specific SME findings"),
+        ("critical_program_coverage", 1, "Agreed critical program register"),
+        ("business_navigation_correctness", 1, "Independent source-checked function-to-code scenarios"),
         ("maintenance_scenarios", 1, "Independent maintenance walkthrough"),
+        ("sme_approval", 1, "Revision-specific IBM i maintenance acceptance"),
+        ("release_blocking_findings", 0, "Independent triage of actual maintenance-release blockers"),
     ):
         results[name] = {"status": "NOT VALIDATED", "numerator": None, "denominator": None, "target": target,
                          "method": "Requires an independent reference set.", "reference_set": reference}
